@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"log"
 	"math/big"
 	"net"
@@ -366,25 +365,19 @@ func buildSubject(certSubject pkix.Name) models.Subject {
 	return subject
 }
 
-// formatKeyID transforms the AuthorityKeyIdentifier to be more readable.
+// formatKeyID renders a key identifier as "keyid:" followed by colon-separated
+// lowercase hex, e.g. keyid:01:a2:ff. See colonHex for why it is built
+// directly.
 func formatKeyID(keyID []byte) *string {
-	tmp := hex.EncodeToString(keyID)
-	var digest string
-
-	for i := 0; i < len(tmp); i += 2 {
-		digest = digest + ":" + tmp[i:i+2]
-	}
-
-	digest = strings.TrimLeft(digest, ":")
-	digest = fmt.Sprintf("keyid:%s", digest)
+	digest := "keyid:" + colonHex(keyID, hexLower)
 
 	return &digest
 }
 
-// formatKeyIDShort transforms the AuthorityKeyIdentifier to be more readable.
+// formatKeyIDShort renders a key identifier as plain lowercase hex, the form
+// CA owners are looked up by. hex.EncodeToString is already lowercase.
 func formatKeyIDShort(keyID []byte) *string {
-	tmp := hex.EncodeToString(keyID)
-	digest := strings.ToLower(tmp)
+	digest := hex.EncodeToString(keyID)
 
 	return &digest
 }
@@ -488,36 +481,53 @@ func ParseNameJSON(name pkix.Name) JSONName {
 
 // calculateHash takes a hash.Hash implementation and calculates the hash of the given data.
 // It returns the hash in the format "XX:XX:XX:...".
-func calculateHash(data []byte, certHasher hash.Hash) string {
-	_, e := certHasher.Write(data)
-	if e != nil {
-		log.Printf("Error while hashing cert: %s\n", e)
+const (
+	hexLower = "0123456789abcdef"
+	hexUpper = "0123456789ABCDEF"
+)
+
+// colonHex renders b as hex pairs separated by colons, in a single allocation.
+//
+// Fingerprints and key IDs are rendered for every entry. The previous code
+// went through fmt.Sprintf("%02x"), strings.ToUpper and a byte-by-byte buffer
+// for fingerprints, and built key IDs by repeated string concatenation - 25
+// allocations for a 20-byte ID. Formatting cost as much as computing the
+// SHA-1 and SHA-256 digests themselves. The output is unchanged;
+// TestFingerprintFormattingUnchanged and TestKeyIDFormattingUnchanged compare
+// it with the previous implementations.
+func colonHex(b []byte, digits string) string {
+	if len(b) == 0 {
 		return ""
 	}
 
-	certHash := fmt.Sprintf("%02x", certHasher.Sum(nil))
-	certHash = strings.ToUpper(certHash)
+	var sb strings.Builder
 
-	var result bytes.Buffer
-	for i := 0; i < len(certHash); i++ {
-		if i%2 == 0 && i > 0 {
-			result.WriteByte(':')
+	sb.Grow(3*len(b) - 1)
+
+	for i, v := range b {
+		if i > 0 {
+			sb.WriteByte(':')
 		}
-		c := certHash[i]
-		result.WriteByte(c)
+
+		sb.WriteByte(digits[v>>4])
+		sb.WriteByte(digits[v&0x0f])
 	}
 
-	return result.String()
+	return sb.String()
 }
 
 // calculateSHA1 calculates the SHA1 fingerprint of the given data.
 func calculateSHA1(data []byte) string {
-	return calculateHash(data, sha1.New()) //nolint:gosec
+	sum := sha1.Sum(data) //nolint:gosec
+
+	return colonHex(sum[:], hexUpper)
 }
 
 // calculateSHA256 calculates the SHA256 fingerprint of the given data.
 func calculateSHA256(data []byte) string {
-	return calculateHash(data, sha256.New())
+	sum := sha256.Sum256(data)
+
+	return colonHex(sum[:], hexUpper)
 }
 
 func parseSignatureAlgorithm(signatureAlgoritm x509.SignatureAlgorithm) string {
