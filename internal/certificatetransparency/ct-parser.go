@@ -22,6 +22,7 @@ import (
 	"github.com/d-Rickyy-b/certstream-server-go/internal/models"
 
 	ct "github.com/google/certificate-transparency-go"
+	ctasn1 "github.com/google/certificate-transparency-go/asn1"
 	"github.com/google/certificate-transparency-go/x509"
 	"github.com/google/certificate-transparency-go/x509/pkix"
 	psl "golang.org/x/net/publicsuffix"
@@ -253,31 +254,7 @@ func leafCertWithIdentity(cert x509.Certificate, identity []byte) models.LeafCer
 	// Parse key type and size
 	leafCert.KeyType = parseKeyType(cert.PublicKeyAlgorithm, cert.PublicKey, cert.RawSubjectPublicKeyInfo)
 
-	// Determine validation type (DV, OV, IV, EV)
-	leafCert.ValidationType = "OV" // default
-	PolicyOIDSString := fmt.Sprintf("%d", cert.PolicyIdentifiers)
-	if strings.Contains(PolicyOIDSString, "2.23.140.1.2.1") {
-		leafCert.ValidationType = "DV"
-	} else if strings.Contains(PolicyOIDSString, "2.23.140.1.1") {
-		leafCert.ValidationType = "EV"
-	} else if strings.Contains(PolicyOIDSString, "2.23.140.1.2.2") {
-		leafCert.ValidationType = "OV"
-	} else if strings.Contains(PolicyOIDSString, "2.23.140.1.2.3") {
-		leafCert.ValidationType = "IV"
-	}
-
-	// Additional checks for validation type
-	if leafCert.Subject.O == nil || *leafCert.Subject.O == "" {
-		leafCert.ValidationType = "DV"
-	}
-
-	// Check for jurisdictionC OID to identify EV (1.3.6.1.4.1.311.60.2.1.3)
-	for _, name := range cert.Subject.Names {
-		if name.Type.String() == "1.3.6.1.4.1.311.60.2.1.3" {
-			leafCert.ValidationType = "EV"
-			break
-		}
-	}
+	leafCert.ValidationType = validationType(&cert, leafCert.Subject.O != nil && *leafCert.Subject.O != "")
 
 	// Determine cert type and count wildcards
 	wildcardCount := 0
@@ -406,6 +383,66 @@ func parseName(input []string) *string {
 	}
 
 	return &result
+}
+
+// CA/Browser Forum reserved certificate policy OIDs, one per validation level
+// (Baseline Requirements 7.1.6.1), and the EV jurisdiction-of-incorporation
+// country attribute.
+var (
+	oidPolicyDV                = ctasn1.ObjectIdentifier{2, 23, 140, 1, 2, 1}
+	oidPolicyEV                = ctasn1.ObjectIdentifier{2, 23, 140, 1, 1}
+	oidPolicyOV                = ctasn1.ObjectIdentifier{2, 23, 140, 1, 2, 2}
+	oidPolicyIV                = ctasn1.ObjectIdentifier{2, 23, 140, 1, 2, 3}
+	oidJurisdictionCountryName = ctasn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 311, 60, 2, 1, 3}
+)
+
+// validationPolicies lists the CA/B policy OIDs in precedence order, should a
+// certificate assert more than one.
+var validationPolicies = []struct {
+	oid  ctasn1.ObjectIdentifier
+	name string
+}{
+	{oidPolicyDV, "DV"},
+	{oidPolicyEV, "EV"},
+	{oidPolicyOV, "OV"},
+	{oidPolicyIV, "IV"},
+}
+
+// validationType reports DV, OV, IV or EV for a certificate.
+//
+// For an end-entity certificate the CA/Browser Forum policy OID decides,
+// matched exactly. Previously the policy list was formatted with %d -
+// "[[2 23 140 1 2 1]]" - and searched for the dotted form, so no policy ever
+// matched: IV certificates came out as OV or DV, and DV- or EV-policy
+// certificates with an Organization but no EV jurisdiction attribute as OV.
+//
+// Without a CA/B policy the heuristics decide, as they always effectively did:
+// the EV jurisdiction attribute means EV, otherwise an Organization means OV,
+// otherwise DV. CA certificates always use the heuristics; intermediates often
+// assert several levels' policies at once, so a policy verdict for them would
+// be meaningless, and this leaves the chain's output unchanged.
+func validationType(cert *x509.Certificate, hasOrganization bool) string {
+	if !cert.IsCA {
+		for _, p := range validationPolicies {
+			for _, id := range cert.PolicyIdentifiers {
+				if id.Equal(p.oid) {
+					return p.name
+				}
+			}
+		}
+	}
+
+	for _, name := range cert.Subject.Names {
+		if name.Type.Equal(oidJurisdictionCountryName) {
+			return "EV"
+		}
+	}
+
+	if hasOrganization {
+		return "OV"
+	}
+
+	return "DV"
 }
 
 // parseKeyType determines the public key algorithm and calculates key size.
