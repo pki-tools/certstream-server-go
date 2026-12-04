@@ -215,13 +215,13 @@ GET http://localhost:8080/domains-only/example.json
       "subject": {
         "CN": "example.com",
         "C": null, "L": null, "O": null, "OU": null, "ST": null,
-        "aggregated": "/CN=example.com",
+        "aggregated": "{\"common_name\":\"example.com\"}",
         "email_address": null
       },
       "issuer": {
         "CN": "R3",
         "C": "US", "L": null, "O": "Let's Encrypt", "OU": null, "ST": null,
-        "aggregated": "/C=US/CN=R3/O=Let's Encrypt",
+        "aggregated": "{\"common_name\":\"R3\",\"country\":\"US\",\"organization\":\"Let's Encrypt\"}",
         "email_address": null
       }
     },
@@ -246,7 +246,8 @@ GET http://localhost:8080/domains-only/example.json
 | `leaf_cert.cert_type` | `"Single"`, `"Multi"`, or `"Wildcard"` |
 | `leaf_cert.cert_type_ext` | SAN counts broken down into total, single, and wildcard |
 | `leaf_cert.validation_type` | `"DV"`, `"OV"`, `"EV"`, or `"IV"`. Taken from the certificate's CA/Browser Forum policy OID when it has one; otherwise inferred — the EV jurisdiction attribute means `EV`, an Organization means `OV`, neither means `DV`. Chain (CA) certificates always use the inference. |
-| `leaf_cert.key_type` | Algorithm and size, e.g. `"RSA2048"`, `"ECDSA256"`, `"Ed25519"` |
+| `leaf_cert.key_type` | Algorithm and size, e.g. `"RSA2048"`, `"ECDSA256"`. Other key types (including Ed25519) are reported as `"Unknown"` |
+| `leaf_cert.subject`, `leaf_cert.issuer` | Distinguished name fields: `CN`, `C`, `L`, `O`, `OU`, `ST` (state or province, OID 2.5.4.8). `email_address` is always `null`. Multiple values of one attribute are joined with `,` in the order they are encoded; a missing attribute is `null`. `aggregated` is a JSON object encoded as a string, holding the same fields plus `serial_number`, `street_address` and `postal_code` when present |
 | `leaf_cert.as_der` | Base64-encoded raw DER certificate (**full stream only**) |
 | `chain` | Array of intermediate certificates (**full stream only**, empty for tiled logs) |
 | `extensions.ctlPoisonByte` | `true` for pre-certificates (RFC 6962 §3.1) |

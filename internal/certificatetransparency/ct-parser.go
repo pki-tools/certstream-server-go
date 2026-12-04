@@ -329,7 +329,9 @@ func buildSubject(certSubject pkix.Name) models.Subject {
 		L:  parseName(certSubject.Locality),
 		O:  parseName(certSubject.Organization),
 		OU: parseName(certSubject.OrganizationalUnit),
-		ST: parseName(certSubject.StreetAddress),
+		// ST is stateOrProvinceName (2.5.4.8). It used to be filled from the
+		// street address (2.5.4.9), which remains available in Aggregated.
+		ST: parseName(certSubject.Province),
 	}
 
 	// Convert to JSON format for aggregated field, omitting the 'names' array
