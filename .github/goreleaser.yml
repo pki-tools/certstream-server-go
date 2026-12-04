@@ -59,6 +59,33 @@ builds:
         goarch: arm64
       - goos: windows
         goarch: 386
+  # Standalone ClickHouse loader, built for the same platforms as the server.
+  - id: certstream-clickhouse
+    main: ./cmd/certstream-clickhouse
+    binary: certstream-clickhouse
+    ldflags: -s -w -X main.version={{.Version}}
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - 386
+      - amd64
+      - arm
+      - arm64
+    ignore:
+      - goos: darwin
+        goarch: 386
+      - goos: darwin
+        goarch: arm
+      - goos: windows
+        goarch: arm
+      - goos: windows
+        goarch: arm64
+      - goos: windows
+        goarch: 386
 checksum:
   name_template: '{{.ProjectName}}_{{.Version}}_checksums.txt'
 changelog:
@@ -131,6 +158,16 @@ archives:
     format: binary
     name_template: >-
       {{- "certstream-proxy_" }}
+      {{- .Version}}_
+      {{- if eq .Os "darwin" }}macOS{{- else }}{{ .Os }}{{ end }}_
+      {{- if eq .Arch "386" }}i386{{- else }}{{ .Arch }}{{ end }}
+
+  - id: clickhouse
+    builds:
+      - certstream-clickhouse
+    format: binary
+    name_template: >-
+      {{- "certstream-clickhouse_" }}
       {{- .Version}}_
       {{- if eq .Os "darwin" }}macOS{{- else }}{{ .Os }}{{ end }}_
       {{- if eq .Arch "386" }}i386{{- else }}{{ .Arch }}{{ end }}

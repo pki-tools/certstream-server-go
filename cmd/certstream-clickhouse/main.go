@@ -1,0 +1,504 @@
+// certstream-clickhouse reads certificates from a certstream websocket and
+// inserts them into the ctlogs.certs ClickHouse table (see ct_db_schema.sql).
+//
+// It talks to ClickHouse over its HTTP interface in the RowBinary format, so
+// it needs no client library and the ClickHouse user needs only INSERT on the
+// table. Rows are buffered and sent in batches, either when a batch is full
+// or when the flush interval passes, whichever comes first.
+//
+// Example:
+//
+//	certstream-clickhouse -ws ws://127.0.0.1:8080/ \
+//	    -ch http://127.0.0.1:8123 -user loader -password secret
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/d-Rickyy-b/certstream-server-go/internal/models"
+)
+
+var version = "dev"
+
+// maxNotAfter mirrors the table's chk_not_after_bounded constraint. A single
+// row that breaks a CHECK constraint makes ClickHouse reject the whole
+// insert, so such rows are dropped here instead.
+var maxNotAfter = time.Date(2061, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+
+// row holds one certificate's values for the columns in insertColumns.
+type row struct {
+	Fingerprint   []byte // 32 raw bytes
+	SerialNumber  string
+	CTLogURL      string
+	CTLogIndex    uint64
+	IssuerKI      []byte // raw bytes, any length
+	IssuerCN      string
+	CAOwner       string
+	NotBefore     int64
+	NotAfter      int64
+	SubjectC      string
+	SubjectCN     string
+	SubjectO      string
+	SubjectST     string
+	SubjectExtra  map[string]string
+	KeyType       string
+	KeySize       int
+	SigAlg        string
+	SANIdentities []string
+	RegDomains    []string
+	SANCount      int
+	SingleSANs    int
+	WildcardSANs  int
+	Validation    int8 // validation_type's Enum8 value
+	CertType      string
+	IsCA          bool
+}
+
+// insertColumns lists the columns the loader sends, in the order appendRow
+// writes them. Columns not listed take their defaults: crt_sh_id and
+// issuer_ca_id are 0 (certstream has no crt.sh IDs), has_real_fingerprint is
+// true, and ingested_at, lifetime_days and cert_key are filled in by ClickHouse.
+const insertColumns = `fingerprint_sha256, serial_number, ct_log_url, ct_log_index, ` +
+	`issuer_ki, issuer_cn, ca_owner, not_before, not_after, nb_date, na_date, ` +
+	`subject_c, subject_cn, subject_o, subject_st, subject_extra, key_type, key_size, sig_alg, ` +
+	`san_identities, reg_domains, san_count, single_sans, wildcard_sans, validation_type, cert_type, is_ca`
+
+// validationTypes are the values of the validation_type Enum8 column.
+var validationTypes = map[string]int8{"dv": 1, "ov": 2, "ev": 3, "iv": 4} // anything else is 'unknown' = 0
+
+// appendRow encodes r in ClickHouse's RowBinary format: integers are little
+// endian, strings and arrays are prefixed with their length as a varint, and
+// a map is an array of key/value pairs. Unlike JSON, it carries the raw bytes
+// that FixedString(32) and issuer_ki hold without any conversion.
+func appendRow(b []byte, r *row) []byte {
+	b = append(b, r.Fingerprint...)
+	b = appendString(b, r.SerialNumber)
+	b = appendString(b, r.CTLogURL)
+	b = binary.LittleEndian.AppendUint64(b, r.CTLogIndex)
+	b = appendString(b, string(r.IssuerKI))
+	b = appendString(b, r.IssuerCN)
+	b = appendString(b, r.CAOwner)
+	b = binary.LittleEndian.AppendUint32(b, uint32(r.NotBefore)) // DateTime
+	b = binary.LittleEndian.AppendUint32(b, uint32(r.NotAfter))
+	b = binary.LittleEndian.AppendUint16(b, uint16(r.NotBefore/86400)) // Date, days since 1970
+	b = binary.LittleEndian.AppendUint16(b, uint16(r.NotAfter/86400))
+	b = appendString(b, r.SubjectC)
+	b = appendString(b, r.SubjectCN)
+	b = appendString(b, r.SubjectO)
+	b = appendString(b, r.SubjectST)
+
+	b = binary.AppendUvarint(b, uint64(len(r.SubjectExtra)))
+	for k, v := range r.SubjectExtra {
+		b = appendString(b, k)
+		b = appendString(b, v)
+	}
+
+	b = appendString(b, r.KeyType)
+	b = binary.LittleEndian.AppendUint16(b, uint16(r.KeySize))
+	b = appendString(b, r.SigAlg)
+	b = appendStrings(b, r.SANIdentities)
+	b = appendStrings(b, r.RegDomains)
+	b = binary.LittleEndian.AppendUint16(b, uint16(r.SANCount))
+	b = binary.LittleEndian.AppendUint16(b, uint16(r.SingleSANs))
+	b = binary.LittleEndian.AppendUint16(b, uint16(r.WildcardSANs))
+	b = append(b, byte(r.Validation))
+	b = appendString(b, r.CertType)
+
+	if r.IsCA {
+		return append(b, 1)
+	}
+
+	return append(b, 0)
+}
+
+func appendString(b []byte, s string) []byte {
+	b = binary.AppendUvarint(b, uint64(len(s)))
+	return append(b, s...)
+}
+
+func appendStrings(b []byte, s []string) []byte {
+	b = binary.AppendUvarint(b, uint64(len(s)))
+	for _, v := range s {
+		b = appendString(b, v)
+	}
+
+	return b
+}
+
+var stats struct {
+	received, inserted, skipped, failed atomic.Int64
+}
+
+func main() {
+	wsURL := flag.String("ws", "ws://127.0.0.1:8080/", "certstream websocket URL (the lite stream is enough)")
+	chURL := flag.String("ch", "http://127.0.0.1:8123", "ClickHouse HTTP(S) URL")
+	user := flag.String("user", "default", "ClickHouse user")
+	password := flag.String("password", "", "ClickHouse password")
+	table := flag.String("table", "ctlogs.certs", "table to insert into")
+	batchSize := flag.Int("batch", 5000, "rows per insert")
+	flushEvery := flag.Duration("flush", 5*time.Second, "insert a partial batch after this long")
+	showVersion := flag.Bool("version", false, "print the version and exit")
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version)
+		return
+	}
+
+	if *batchSize < 1 {
+		log.Fatal("-batch must be at least 1")
+	}
+
+	ch := &clickhouse{
+		url:      strings.TrimRight(*chURL, "/") + "/",
+		user:     *user,
+		password: *password,
+		query:    "INSERT INTO " + *table + " (" + insertColumns + ") FORMAT RowBinary",
+		client:   &http.Client{Timeout: 60 * time.Second},
+	}
+
+	// Fail fast on a wrong address, credentials, table name or column list
+	// by inserting no rows.
+	if err := ch.exec(context.Background(), ch.query, nil); err != nil {
+		log.Fatalf("ClickHouse check failed: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	rows := make(chan row, *batchSize*4)
+	done := make(chan struct{})
+
+	go func() {
+		insertLoop(ch, rows, *batchSize, *flushEvery)
+		close(done)
+	}()
+
+	go logStats(ctx)
+
+	readLoop(ctx, *wsURL, rows)
+	close(rows)
+	<-done // the remaining rows are inserted before exiting
+
+	log.Printf("stopped: received %d, inserted %d, skipped %d, failed %d",
+		stats.received.Load(), stats.inserted.Load(), stats.skipped.Load(), stats.failed.Load())
+}
+
+// readLoop reads from the websocket until ctx is cancelled, reconnecting
+// with a growing delay whenever the connection drops.
+func readLoop(ctx context.Context, wsURL string, rows chan<- row) {
+	backoff := time.Second
+
+	for ctx.Err() == nil {
+		start := time.Now()
+
+		err := readConnection(ctx, wsURL, rows)
+		if ctx.Err() != nil {
+			return
+		}
+
+		if time.Since(start) > time.Minute {
+			backoff = time.Second
+		}
+
+		log.Printf("websocket: %v; reconnecting in %s", err, backoff)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+
+		backoff = min(backoff*2, 30*time.Second)
+	}
+}
+
+func readConnection(ctx context.Context, wsURL string, rows chan<- row) error {
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	log.Printf("connected to %s", wsURL)
+
+	// Unblock ReadMessage on shutdown.
+	stopClose := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stopClose()
+
+	for {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			return err
+		}
+
+		var entry models.Entry
+		if err := json.Unmarshal(msg, &entry); err != nil || entry.MessageType != "certificate_update" {
+			continue
+		}
+
+		stats.received.Add(1)
+
+		r, ok := toRow(&entry.Data)
+		if !ok {
+			stats.skipped.Add(1)
+			continue
+		}
+
+		select {
+		case rows <- r:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// toRow maps a certstream entry onto the table's columns. It returns false
+// for entries the table would reject.
+func toRow(d *models.Data) (row, bool) {
+	c := &d.LeafCert
+
+	fingerprint, err := hex.DecodeString(strings.ReplaceAll(c.SHA256, ":", ""))
+	if err != nil || len(fingerprint) != 32 {
+		return row{}, false // also catches the domains-only stream, which has no certificate fields
+	}
+
+	if c.SerialNumber == "" || c.NotBefore < 0 || c.NotAfter >= maxNotAfter || c.NotBefore > c.NotAfter {
+		return row{}, false
+	}
+
+	var issuerKI []byte
+	if aki := c.Extensions.AuthorityKeyIdentifier; aki != nil {
+		issuerKI, _ = hex.DecodeString(*aki) // left empty if malformed
+	}
+
+	keyType, keySize := splitKeyType(c.KeyType)
+
+	r := row{
+		Fingerprint:   fingerprint,
+		SerialNumber:  c.SerialNumber,
+		CTLogURL:      d.Source.URL,
+		CTLogIndex:    d.CertIndex,
+		IssuerKI:      issuerKI,
+		IssuerCN:      str(c.Issuer.CN),
+		CAOwner:       c.CAOwner,
+		NotBefore:     c.NotBefore,
+		NotAfter:      c.NotAfter,
+		SubjectC:      str(c.Subject.C),
+		SubjectCN:     str(c.Subject.CN),
+		SubjectO:      str(c.Subject.O),
+		SubjectST:     str(c.Subject.ST),
+		SubjectExtra:  subjectExtra(&c.Subject),
+		KeyType:       keyType,
+		KeySize:       keySize,
+		SigAlg:        c.SignatureAlgorithm,
+		SANIdentities: c.AllDomains,
+		RegDomains:    c.AllRegDomains,
+		SANCount:      clamp16(c.CertTypeExt.SANCount),
+		SingleSANs:    clamp16(c.CertTypeExt.SingleSANCount),
+		WildcardSANs:  clamp16(c.CertTypeExt.WildcardSANCount),
+		Validation:    validationTypes[strings.ToLower(c.ValidationType)],
+		CertType:      c.CertType,
+		IsCA:          c.IsCA,
+	}
+
+	return r, true
+}
+
+// subjectExtra collects the subject attributes that have no column of their
+// own. Locality and organizational unit come from the subject fields; street
+// address, postal code and serial number are only in "aggregated".
+func subjectExtra(s *models.Subject) map[string]string {
+	extra := map[string]string{}
+
+	if v := str(s.L); v != "" {
+		extra["L"] = v
+	}
+
+	if v := str(s.OU); v != "" {
+		extra["OU"] = v
+	}
+
+	if s.Aggregated != nil {
+		var agg struct {
+			StreetAddress string `json:"street_address"`
+			PostalCode    string `json:"postal_code"`
+			SerialNumber  string `json:"serial_number"`
+		}
+
+		if json.Unmarshal([]byte(*s.Aggregated), &agg) == nil {
+			if agg.StreetAddress != "" {
+				extra["street"] = agg.StreetAddress
+			}
+
+			if agg.PostalCode != "" {
+				extra["postalCode"] = agg.PostalCode
+			}
+
+			if agg.SerialNumber != "" {
+				extra["serialNumber"] = agg.SerialNumber
+			}
+		}
+	}
+
+	return extra
+}
+
+// splitKeyType splits certstream's key type, e.g. "RSA2048" or "ECDSA256",
+// into the algorithm and the size. The size is 0 when certstream gives none,
+// as for "Unknown".
+func splitKeyType(s string) (string, int) {
+	i := len(s)
+	for i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
+		i--
+	}
+
+	size, err := strconv.Atoi(s[i:])
+	if err != nil || i == 0 {
+		return s, 0
+	}
+
+	return s[:i], clamp16(size)
+}
+
+// insertLoop batches rows and inserts them until rows is closed.
+func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.Duration) {
+	var buf []byte
+	n := 0
+
+	ticker := time.NewTicker(flushEvery)
+	defer ticker.Stop()
+
+	flush := func() {
+		if n == 0 {
+			return
+		}
+
+		if err := ch.insert(buf); err != nil {
+			log.Printf("insert of %d rows failed, dropping them: %v", n, err)
+			stats.failed.Add(int64(n))
+		} else {
+			stats.inserted.Add(int64(n))
+		}
+
+		buf = buf[:0]
+		n = 0
+	}
+
+	for {
+		select {
+		case r, ok := <-rows:
+			if !ok {
+				flush()
+				return
+			}
+
+			buf = appendRow(buf, &r)
+			n++
+			if n >= batchSize {
+				flush()
+			}
+		case <-ticker.C:
+			flush()
+		}
+	}
+}
+
+type clickhouse struct {
+	url, user, password, query string
+	client                     *http.Client
+}
+
+// insert sends one batch, retrying a few times so that a short ClickHouse
+// restart does not lose data. Retrying is safe: ClickHouse discards a
+// repeated identical insert block, and the table deduplicates anyway.
+func (ch *clickhouse) insert(body []byte) error {
+	var err error
+
+	for attempt, wait := 0, time.Second; attempt < 4; attempt, wait = attempt+1, wait*2 {
+		if attempt > 0 {
+			log.Printf("insert failed, retrying in %s: %v", wait, err)
+			time.Sleep(wait)
+		}
+
+		if err = ch.exec(context.Background(), ch.query, body); err == nil {
+			return nil
+		}
+	}
+
+	return err
+}
+
+func (ch *clickhouse) exec(ctx context.Context, query string, body []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ch.url+"?query="+url.QueryEscape(query), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+
+	// Credentials go in headers rather than the URL so they stay out of
+	// ClickHouse's and any proxy's access logs.
+	req.Header.Set("X-ClickHouse-User", ch.user)
+	req.Header.Set("X-ClickHouse-Key", ch.password)
+
+	resp, err := ch.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return errors.New(resp.Status + ": " + strings.TrimSpace(string(msg)))
+	}
+
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	return nil
+}
+
+func logStats(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			log.Printf("received %d, inserted %d, skipped %d, failed %d",
+				stats.received.Load(), stats.inserted.Load(), stats.skipped.Load(), stats.failed.Load())
+		}
+	}
+}
+
+func str(s *string) string {
+	if s == nil {
+		return ""
+	}
+
+	return *s
+}
+
+func clamp16(n int) int {
+	return max(0, min(n, 65535))
+}

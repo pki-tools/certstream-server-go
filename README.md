@@ -768,6 +768,44 @@ Flags:
   --version                  Print version and exit
 ```
 
+And `certstream-clickhouse`, a loader that reads the stream and inserts each certificate into the `ctlogs.certs` table defined in [`ct_db_schema.sql`](ct_db_schema.sql):
+
+```
+certstream-clickhouse [flags]
+
+Flags:
+  -ws string        certstream websocket URL; the lite stream is enough (default "ws://127.0.0.1:8080/")
+  -ch string        ClickHouse HTTP(S) URL (default "http://127.0.0.1:8123")
+  -user string      ClickHouse user (default "default")
+  -password string  ClickHouse password
+  -table string     table to insert into (default "ctlogs.certs")
+  -batch int        rows per insert (default 5000)
+  -flush duration   insert a partial batch after this long (default 5s)
+  -version          print the version and exit
+```
+
+It sends batches over ClickHouse's HTTP interface in the RowBinary format, so it needs no ClickHouse client library. The schema's materialized views run with the inserting user's privileges, so that user needs:
+
+```sql
+GRANT SELECT, INSERT ON ctlogs.certs TO loader;
+GRANT INSERT ON ctlogs.cert_identities TO loader;
+GRANT INSERT ON ctlogs.cert_reg_domains TO loader;
+GRANT INSERT ON ctlogs.subject_orgs TO loader;
+GRANT INSERT ON ctlogs.cert_stats_daily TO loader;
+GRANT INSERT ON ctlogs.suffix_stats_daily TO loader;
+```
+
+It checks the connection, credentials and table at startup by inserting no rows. It reconnects to the websocket if the connection drops, retries a failed insert three times, and inserts what it has buffered when stopped with Ctrl-C or SIGTERM. Counts of received, inserted, skipped and failed certificates are logged every minute.
+
+Notes on the mapping:
+
+- `crt_sh_id` and `issuer_ca_id` are left at 0: they are crt.sh database IDs, which the stream does not carry.
+- `san_identities` is `all_domains`: the DNS names in the SAN extension plus the subject CN if it is not among them. IP-address and email SANs are not included.
+- `subject_extra` holds `L`, `OU`, `street`, `postalCode` and `serialNumber` when present. Email addresses and unrecognised attributes are not in the stream.
+- `key_type`/`key_size` split certstream's key type, so `RSA2048` becomes `RSA` and 2048. Keys certstream reports as `Unknown`, including Ed25519, get size 0.
+- Entries that would break the table's CHECK constraints (`not_after` in 2061 or later, `not_before` after `not_after`) are skipped, as are those with `not_before` before 1970. One such row would make ClickHouse reject the whole batch.
+- The password given with `-password` is visible to other local users in the process list.
+
 ---
 
 ## Network requirements
