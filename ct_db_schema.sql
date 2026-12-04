@@ -51,7 +51,16 @@ CREATE TABLE IF NOT EXISTS ctlogs.certs
 
     -- Issuer ----------------------------------------------------------------
     issuer_ca_id        UInt32,                        -- was UInt16; crt.sh ca.id overflowed it
-    issuer_ki             FixedString(20),                -- raw AKI bytes
+    -- String, not FixedString(20): RFC 5280 only requires the
+    -- AuthorityKeyIdentifier's keyIdentifier to be an OCTET STRING, with no
+    -- mandated length. 20 bytes (a SHA-1 of the issuer's public key, RFC
+    -- 5280 §4.2.1.2 method (1)) is the overwhelmingly common case but not
+    -- universal — some CAs use a SHA-256-based identifier or another
+    -- construction. This used to be FixedString(20), which either rejected
+    -- or (every ingest path) silently zeroed every other CA's AKI rather
+    -- than erroring, hiding the loss. Payload only, never in ORDER BY, so
+    -- widening it is free.
+    issuer_ki             String,                        -- raw AKI bytes, whatever length the CA used
     issuer_cn             LowCardinality(String),
     ca_owner              LowCardinality(String),         -- payload only — NEVER in ORDER BY, see DECISIONS.md #3
 
@@ -95,25 +104,42 @@ CREATE TABLE IF NOT EXISTS ctlogs.certs
     validation_type Enum8('unknown' = 0, 'dv' = 1, 'ov' = 2, 'ev' = 3, 'iv' = 4),
     cert_type        LowCardinality(String),
     is_ca             Bool,
-    -- Load-bearing: see docs/INGEST_NOTES.md §3. Drives `version` below, which
-    -- is what lets a final certificate supersede its precertificate regardless
-    -- of arrival order. Leaving this `unknown` degrades silently to
-    -- last-write-wins.
-    entry_type Enum8('unknown' = 0, 'precert' = 1, 'cert' = 2),
 
     -- Ingest bookkeeping ------------------------------------------------------
+    -- Deliberately the ReplacingMergeTree version parameter directly, not a
+    -- separate derived column: whichever row was ingested most recently
+    -- wins on merge, full stop. There is no entry_type (precert vs final)
+    -- distinction anywhere in this table, by design — see DECISIONS.md #15.
+    -- A precert and its final certificate share (na_date, nb_date,
+    -- serial_number) and therefore the subject/SAN/validity content this
+    -- schema is queried for; which of the two happens to produce the
+    -- surviving row is irrelevant to that content, so there is nothing for
+    -- a version column to need to get right beyond "latest wins." Any
+    -- client can stream in a precert's data, a final certificate's data,
+    -- both, in any order, any number of times, from any number of
+    -- uncoordinated writers, and this converges to exactly one row with no
+    -- dedup logic required on the client side at all.
     ingested_at DateTime DEFAULT now(),
-    -- 2^40 seconds dominates any plausible unix timestamp, so (entry_type =
-    -- 'cert') alone decides the high bit: a final certificate always wins over
-    -- a precert no matter which arrived first. Within the same entry_type,
-    -- the later ingest wins.
-    -- ClickHouse has no infix `<<` operator; bit shifts are the bitShiftLeft() function.
-    version UInt64 MATERIALIZED bitShiftLeft(toUInt64(entry_type = 'cert'), 40) + toUnixTimestamp(ingested_at),
     -- 8-byte hash used as the join key from cert_identities / cert_reg_domains
     -- back to this table, instead of carrying the full 32-byte fingerprint
     -- through a 3-5x fan-out. Expected collisions across ~4B certs: ~0.4 — see
     -- DECISIONS.md #7. NEVER send this; it is MATERIALIZED.
-    cert_key UInt64 MATERIALIZED sipHash64(fingerprint_sha256),
+    --
+    -- Hashed from (na_date, nb_date, serial_number) — this table's own dedup
+    -- identity (DECISIONS.md #2) — NOT from fingerprint_sha256. A precert and
+    -- its final certificate share na_date/nb_date/serial (same TBSCertificate
+    -- modulo the poison/SCT extensions) but have DIFFERENT fingerprints — so
+    -- hashing the fingerprint gave the pair two different cert_key values.
+    -- certs itself still collapsed the pair correctly via ORDER BY, but every
+    -- downstream consumer of cert_key did not: cert_identities/cert_reg_domains
+    -- carried one copy of every SAN/domain per entry instead of one total,
+    -- and every uniqState(cert_key) rollup (subject_orgs, cert_stats_daily,
+    -- suffix_stats_daily) double-counted every certificate that had both a
+    -- precert and a final certificate ingested — which is effectively all of
+    -- them. Hashing the dedup identity instead makes cert_key identical
+    -- across the pair, so all of that collapses the same way certs itself
+    -- already did.
+    cert_key UInt64 MATERIALIZED sipHash64(na_date, nb_date, serial_number),
 
     CONSTRAINT chk_not_after_bounded CHECK not_after < toDateTime('2061-01-01 00:00:00'),
     CONSTRAINT chk_validity_order CHECK not_before <= not_after,
@@ -137,7 +163,7 @@ CREATE TABLE IF NOT EXISTS ctlogs.certs
     -- re-measure with Section 6b before trusting it at scale.
     INDEX idx_subject_o_token subject_o TYPE tokenbf_v1(4096, 4, 0) GRANULARITY 4
 )
-ENGINE = ReplacingMergeTree(version)
+ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(na_date)
 PRIMARY KEY (na_date, nb_date, serial_number)
 ORDER BY (na_date, nb_date, serial_number)
@@ -296,6 +322,13 @@ GROUP BY subject_o;
 -- correct even against unmerged parts — dashboards never wait on a merge.
 -- sumState metrics are NOT duplicate-safe; treat the current day as
 -- provisional for any sum-based measure.
+--
+-- There is no entry_type dimension anywhere in this schema (DECISIONS.md
+-- #15) — certs itself carries no precert/final distinction, so there is
+-- nothing to group by here either. cert_key is hashed from certs' own
+-- dedup identity (na_date, nb_date, serial_number — see its comment in
+-- Section 1), so a precert's and its final certificate's contributions
+-- always collapse to one cert_key and therefore one uniqState entry.
 
 CREATE TABLE IF NOT EXISTS ctlogs.cert_stats_daily
 (
@@ -303,13 +336,12 @@ CREATE TABLE IF NOT EXISTS ctlogs.cert_stats_daily
     ca_owner         LowCardinality(String),
     validation_type Enum8('unknown' = 0, 'dv' = 1, 'ov' = 2, 'ev' = 3, 'iv' = 4),
     key_type         LowCardinality(String),
-    entry_type       Enum8('unknown' = 0, 'precert' = 1, 'cert' = 2),
     cert_count       AggregateFunction(uniq, UInt64),
     -- Provisional for the current (still-arriving) day — see note above.
     total_sans_state SimpleAggregateFunction(sum, UInt64)
 )
 ENGINE = AggregatingMergeTree
-ORDER BY (nb_date, ca_owner, validation_type, key_type, entry_type)
+ORDER BY (nb_date, ca_owner, validation_type, key_type)
 SETTINGS storage_policy = 'main_disk';
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS ctlogs.mv_cert_stats_daily
@@ -320,11 +352,10 @@ SELECT
     ca_owner,
     validation_type,
     key_type,
-    entry_type,
     uniqState(cert_key)     AS cert_count,
     sum(san_count)           AS total_sans_state
 FROM ctlogs.certs
-GROUP BY nb_date, ca_owner, validation_type, key_type, entry_type;
+GROUP BY nb_date, ca_owner, validation_type, key_type;
 
 CREATE TABLE IF NOT EXISTS ctlogs.suffix_stats_daily
 (
