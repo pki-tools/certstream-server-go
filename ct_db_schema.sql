@@ -21,9 +21,10 @@
 -- are then fetched through certs' primary index. Section 6 has an example
 -- query for each common question.
 --
--- Retention: rows are removed 200 days after the certificate expires, by
--- dropping whole monthly partitions (Section 1). Change the 200 in every
--- TTL clause to keep more or less. cert_stats_daily has no TTL.
+-- Retention: nothing is removed automatically. Section 7d has the queries
+-- that remove certificates expired more than 200 days ago, by dropping
+-- whole monthly partitions; run them when you choose. cert_stats_daily is
+-- not partitioned and keeps everything.
 --
 -- Apply with:
 --   clickhouse-client --multiquery < ct_db_schema.sql
@@ -52,12 +53,11 @@ CREATE DATABASE IF NOT EXISTS ctlogs;
 -- before they are inserted. Use FINAL, or count distinct serial numbers, when
 -- exact numbers matter; cert_stats_daily gives fast approximate counts.
 --
--- Partitioning and retention. Partitions are by expiry month, so the
--- 200-day TTL drops whole partitions (ttl_only_drop_parts) instead of
--- rewriting parts, and every copy of a certificate lands in the same
--- partition. A month's partition is dropped once its last certificate has
--- been expired for 200 days. The partition also lets "expiring between"
--- skip other months, and the minmax index on not_after narrows it further.
+-- Partitioning. Partitions are by expiry month, so old certificates are
+-- removed by dropping whole partitions (Section 7d), which deletes files
+-- instead of rewriting parts, and every copy of a certificate lands in the
+-- same partition. The partition also lets "expiring between" skip other
+-- months, and the minmax index on not_after narrows it further.
 -- Once no new certificates can arrive for a month (it has begun), its
 -- partition is merged into one part, leaving it fully deduplicated.
 --
@@ -127,10 +127,8 @@ CREATE TABLE IF NOT EXISTS ctlogs.certs
 ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(not_after)
 ORDER BY (not_before, serial_number)
-TTL not_after + INTERVAL 200 DAY DELETE
 SETTINGS
     storage_policy = 'main_disk',
-    ttl_only_drop_parts = 1,
     min_age_to_force_merge_seconds = 14400,
     min_age_to_force_merge_on_partition_only = 1;
 
@@ -156,15 +154,13 @@ CREATE TABLE IF NOT EXISTS ctlogs.cert_fqdns
     fqdn_rev      String CODEC(ZSTD(1)),
     not_before    DateTime('UTC') CODEC(ZSTD(1)),
     serial_number String CODEC(ZSTD(1)),
-    na_date       Date CODEC(ZSTD(1))               -- for partitioning and TTL
+    na_date       Date CODEC(ZSTD(1))               -- toDate(not_after), for partitioning
 )
 ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(na_date)
 ORDER BY (fqdn_rev, not_before, serial_number)
-TTL na_date + INTERVAL 200 DAY DELETE
 SETTINGS
     storage_policy = 'main_disk',
-    ttl_only_drop_parts = 1,
     min_age_to_force_merge_seconds = 14400,
     min_age_to_force_merge_on_partition_only = 1;
 
@@ -202,10 +198,8 @@ CREATE TABLE IF NOT EXISTS ctlogs.cert_reg_domains
 ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(na_date)
 ORDER BY (reg_domain, not_before, serial_number)
-TTL na_date + INTERVAL 200 DAY DELETE
 SETTINGS
     storage_policy = 'main_disk',
-    ttl_only_drop_parts = 1,
     min_age_to_force_merge_seconds = 14400,
     min_age_to_force_merge_on_partition_only = 1;
 
@@ -244,10 +238,8 @@ CREATE TABLE IF NOT EXISTS ctlogs.cert_orgs
 ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(na_date)
 ORDER BY (subject_o, not_before, serial_number)
-TTL na_date + INTERVAL 200 DAY DELETE
 SETTINGS
     storage_policy = 'main_disk',
-    ttl_only_drop_parts = 1,
     min_age_to_force_merge_seconds = 14400,
     min_age_to_force_merge_on_partition_only = 1;
 
@@ -281,7 +273,8 @@ WHERE subject_o != '';
 -- (Plain uniq is more precise but keeps up to 256 KB per group: in testing
 -- it was 4.5 times the size and slower to query than an exact count.)
 --
--- No TTL: it keeps the history after certs has dropped the rows. Read it
+-- Not partitioned: it keeps the history after old certificates are
+-- removed from the other tables (Section 7d). Read it
 -- with uniqCombinedMerge(14)(certs). For other breakdowns (key type,
 -- signature algorithm, ...) query certs, or add a column here; each extra
 -- column multiplies the number of groups.
@@ -478,3 +471,41 @@ GROUP BY nb_date, ca_owner, issuer_cn, validation_type;
 --
 --   SELECT count() AS rows, uniqExact(serial_number) AS certs
 --   FROM ctlogs.certs WHERE not_before >= now() - INTERVAL 1 DAY;
+--
+-- 7d. Removing certificates expired more than 200 days ago. Nothing does
+-- this automatically. Each month's certificates are in their own partition
+-- of certs, cert_fqdns, cert_reg_domains and cert_orgs (named YYYYMM after
+-- the expiry month), so removal drops whole partitions: it deletes files,
+-- takes seconds and needs no merge. A month is dropped only once its last
+-- day is more than 200 days ago, so no certificate goes before it has been
+-- expired for 200 days, and some stay up to a month longer.
+-- cert_stats_daily is left alone.
+--
+-- ALTER TABLE ... DROP PARTITION takes a literal partition name, so this
+-- query writes the statements; change 200 to keep more or less. Review the
+-- list, then run it:
+--
+--   SELECT DISTINCT concat('ALTER TABLE ctlogs.', table, ' DROP PARTITION ', partition_id,
+--                          ' SETTINGS max_partition_size_to_drop = 0;') AS stmt
+--   FROM system.parts
+--   WHERE database = 'ctlogs' AND active
+--     AND table IN ('certs', 'cert_fqdns', 'cert_reg_domains', 'cert_orgs')
+--     AND toLastDayOfMonth(toDate(concat(substring(partition_id, 1, 4), '-', substring(partition_id, 5, 2), '-01')))
+--         < today() - INTERVAL 200 DAY
+--   ORDER BY stmt;
+--
+-- Or generate and run them in one step from a shell:
+--
+--   clickhouse-client --query "<the query above> FORMAT TSVRaw" | clickhouse-client --multiquery
+--
+-- max_partition_size_to_drop = 0 lifts ClickHouse's default refusal to drop
+-- a partition larger than 50 GB.
+--
+-- To remove at an exact cut-off instead of whole months, use a lightweight
+-- delete, which is much slower and leaves the space to be reclaimed by later
+-- merges; the lookup tables need the same with na_date:
+--
+--   DELETE FROM ctlogs.certs WHERE not_after < now() - INTERVAL 200 DAY;
+--   DELETE FROM ctlogs.cert_fqdns WHERE na_date < today() - INTERVAL 200 DAY;
+--   DELETE FROM ctlogs.cert_reg_domains WHERE na_date < today() - INTERVAL 200 DAY;
+--   DELETE FROM ctlogs.cert_orgs WHERE na_date < today() - INTERVAL 200 DAY;
