@@ -138,3 +138,57 @@ func TestDedup(t *testing.T) {
 		t.Fatal("disabled filter dropped a row")
 	}
 }
+
+func TestIgnoreRules(t *testing.T) {
+	ir := newIgnoreRules()
+	if got := ir.String(); got != "issuer_cn=Merge Delay Intermediate 1" {
+		t.Fatalf("default rules = %q", got)
+	}
+
+	merge := &row{IssuerCN: "Merge Delay Intermediate 1"}
+	other := &row{IssuerCN: "R11", RegDomains: []string{"example.com"}}
+
+	if !ir.match(merge) || ir.match(other) {
+		t.Fatal("default rule matched wrongly")
+	}
+
+	if ir.rules[0].count.Load() != 1 {
+		t.Fatalf("rule count = %d, want 1", ir.rules[0].count.Load())
+	}
+
+	// The first -ignore replaces the defaults; later ones add to it.
+	if err := ir.Set("ca_owner=Test CA"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ir.Set("reg_domain=Example.COM"); err != nil {
+		t.Fatal(err)
+	}
+
+	if ir.match(merge) {
+		t.Error("default rule still applied after -ignore was given")
+	}
+
+	if !ir.match(other) {
+		t.Error("reg_domain rule did not match, ignoring case")
+	}
+
+	if !ir.match(&row{CAOwner: "Test CA"}) || ir.match(&row{CAOwner: "test ca"}) {
+		t.Error("ca_owner must match exactly")
+	}
+
+	for _, bad := range []string{"issuer_cn", "nosuchfield=x", "issuer_cn=", "=x"} {
+		if err := ir.Set(bad); err == nil {
+			t.Errorf("Set(%q) accepted", bad)
+		}
+	}
+
+	none := newIgnoreRules()
+	if err := none.Set("none"); err != nil || len(none.rules) != 0 || none.match(merge) {
+		t.Error("-ignore none should leave no rules")
+	}
+
+	if got := promLabel(`a"b\c`); got != `a\"b\\c` {
+		t.Errorf("promLabel = %q", got)
+	}
+}

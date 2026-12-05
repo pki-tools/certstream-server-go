@@ -32,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/VictoriaMetrics/metrics"
 	"github.com/gorilla/websocket"
 
 	"github.com/d-Rickyy-b/certstream-server-go/internal/models"
@@ -203,6 +204,8 @@ func main() {
 	table := flag.String("table", "ctlogs.certs", "table to insert into")
 	batchSize := flag.Int("batch", 5000, "rows per insert")
 	flushEvery := flag.Duration("flush", 5*time.Second, "insert a partial batch after this long")
+	ignore := newIgnoreRules()
+	flag.Var(ignore, "ignore", "ignore certificates where `field=value`; repeat for more rules, none for no rules (fields: issuer_cn, ca_owner, subject_cn, subject_o, ct_log_url, reg_domain)")
 	dedupSize := flag.Int("dedup", 2000000, "remember this many recent serial numbers and drop repeated certificates; 0 to disable")
 	listen := flag.String("listen", "127.0.0.1:9180", "address for the status page and /metrics; empty to disable")
 	showVersion := flag.Bool("version", false, "print the version and exit")
@@ -234,6 +237,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	for _, rule := range ignore.rules {
+		log.Printf("ignoring certificates where %s", rule)
+
+		count := rule.count
+		metrics.NewGauge(`certstream_clickhouse_ignored_total{rule="`+promLabel(rule.String())+`"}`,
+			func() float64 { return float64(count.Load()) })
+	}
+
+	stats.ignore = ignore
+
 	rows := make(chan row, *batchSize*4)
 	done := make(chan struct{})
 	dd := newDedup(*dedupSize)
@@ -253,23 +266,24 @@ func main() {
 
 	go monitor(done)
 
-	readLoop(ctx, *wsURL, rows, dd)
+	readLoop(ctx, *wsURL, rows, ignore, dd)
 	close(rows)
 	<-done // the remaining rows are inserted before exiting
 
-	log.Printf("stopped: received %d, inserted %d, duplicates %d, skipped %d, failed %d",
-		stats.received.Load(), stats.inserted.Load(), stats.duplicates.Load(), stats.skipped.Load(), stats.failed.Load())
+	log.Printf("stopped: received %d, inserted %d, ignored %d, duplicates %d, skipped %d, failed %d",
+		stats.received.Load(), stats.inserted.Load(), stats.ignored.Load(), stats.duplicates.Load(),
+		stats.skipped.Load(), stats.failed.Load())
 }
 
 // readLoop reads from the websocket until ctx is cancelled, reconnecting
 // with a growing delay whenever the connection drops.
-func readLoop(ctx context.Context, wsURL string, rows chan<- row, dd *dedup) {
+func readLoop(ctx context.Context, wsURL string, rows chan<- row, ignore *ignoreRules, dd *dedup) {
 	backoff := time.Second
 
 	for ctx.Err() == nil {
 		start := time.Now()
 
-		err := readConnection(ctx, wsURL, rows, dd)
+		err := readConnection(ctx, wsURL, rows, ignore, dd)
 		stats.connected.Store(false)
 
 		if ctx.Err() != nil {
@@ -295,7 +309,7 @@ func readLoop(ctx context.Context, wsURL string, rows chan<- row, dd *dedup) {
 	}
 }
 
-func readConnection(ctx context.Context, wsURL string, rows chan<- row, dd *dedup) error {
+func readConnection(ctx context.Context, wsURL string, rows chan<- row, ignore *ignoreRules, dd *dedup) error {
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return err
@@ -326,6 +340,13 @@ func readConnection(ctx context.Context, wsURL string, rows chan<- row, dd *dedu
 		r, ok := toRow(&entry.Data)
 		if !ok {
 			stats.skipped.Add(1)
+			continue
+		}
+
+		// Before the duplicate filter, so ignored certificates do not take
+		// up its memory.
+		if ignore.match(&r) {
+			stats.ignored.Add(1)
 			continue
 		}
 

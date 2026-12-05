@@ -20,7 +20,7 @@ import (
 // difference, less duplicates, skipped and failed, is pending: rows waiting
 // in the queue, in the batch being built, or in an insert still running.
 var stats struct {
-	received, inserted, duplicates, skipped, failed atomic.Int64
+	received, inserted, ignored, duplicates, skipped, failed atomic.Int64
 
 	inserts      atomic.Int64 // batches inserted
 	insertErrors atomic.Int64 // failed insert attempts, including those retried
@@ -36,6 +36,7 @@ var stats struct {
 	lastError atomic.Pointer[errorInfo]
 
 	queueLen, queueCap, dedupSize func() int
+	ignore                        *ignoreRules
 }
 
 type errorInfo struct {
@@ -48,7 +49,8 @@ func recordError(err error) {
 }
 
 func pending() int64 {
-	return stats.received.Load() - stats.duplicates.Load() - stats.skipped.Load() - stats.inserted.Load() - stats.failed.Load()
+	return stats.received.Load() - stats.ignored.Load() - stats.duplicates.Load() - stats.skipped.Load() -
+		stats.inserted.Load() - stats.failed.Load()
 }
 
 var insertDuration = metrics.NewHistogram("certstream_clickhouse_insert_duration_seconds")
@@ -59,6 +61,7 @@ func init() {
 
 	gauge(`certstream_clickhouse_certificates_total{state="received"}`, counter(&stats.received))
 	gauge(`certstream_clickhouse_certificates_total{state="inserted"}`, counter(&stats.inserted))
+	gauge(`certstream_clickhouse_certificates_total{state="ignored"}`, counter(&stats.ignored))
 	gauge(`certstream_clickhouse_certificates_total{state="duplicate"}`, counter(&stats.duplicates))
 	gauge(`certstream_clickhouse_certificates_total{state="skipped"}`, counter(&stats.skipped))
 	gauge(`certstream_clickhouse_certificates_total{state="failed"}`, counter(&stats.failed))
@@ -150,8 +153,8 @@ func monitor(stop <-chan struct{}) {
 
 			if i%int(time.Minute/sampleEvery) == 0 {
 				rr, ir := rates(time.Minute)
-				log.Printf("received %d (%.0f/s), inserted %d (%.0f/s), duplicates %d, pending %d, skipped %d, failed %d, queue %d/%d, lag %.1fs",
-					stats.received.Load(), rr, stats.inserted.Load(), ir, stats.duplicates.Load(), pending(),
+				log.Printf("received %d (%.0f/s), inserted %d (%.0f/s), ignored %d, duplicates %d, pending %d, skipped %d, failed %d, queue %d/%d, lag %.1fs",
+					stats.received.Load(), rr, stats.inserted.Load(), ir, stats.ignored.Load(), stats.duplicates.Load(), pending(),
 					stats.skipped.Load(), stats.failed.Load(), stats.queueLen(), stats.queueCap(),
 					float64(stats.lastLag.Load())/1000)
 			}
@@ -170,6 +173,8 @@ type status struct {
 	Reconnects     int64      `json:"reconnects"`
 	Received       int64      `json:"received"`
 	Inserted       int64      `json:"inserted"`
+	Ignored        int64      `json:"ignored"`
+	IgnoreRules    []ruleStat `json:"ignore_rules"`
 	Duplicates     int64      `json:"duplicates"`
 	DedupEntries   int        `json:"dedup_entries"`
 	Skipped        int64      `json:"skipped"`
@@ -215,6 +220,7 @@ func serveStatus(addr, wsURL, table string, batchSize int) {
 			Connected: stats.connected.Load(), ConnectedSince: stats.connectedSince.Load(),
 			Reconnects: stats.reconnects.Load(),
 			Received:   stats.received.Load(), Inserted: stats.inserted.Load(),
+			Ignored: stats.ignored.Load(), IgnoreRules: ruleStats(),
 			Duplicates: stats.duplicates.Load(), DedupEntries: stats.dedupSize(),
 			Skipped: stats.skipped.Load(), Failed: stats.failed.Load(), Pending: pending(),
 			ReceivedRate: round1(rr), InsertedRate: round1(ir),
@@ -239,6 +245,24 @@ func serveStatus(addr, wsURL, table string, batchSize int) {
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatalf("status listener: %v", err)
 	}
+}
+
+type ruleStat struct {
+	Rule    string `json:"rule"`
+	Ignored int64  `json:"ignored"`
+}
+
+func ruleStats() []ruleStat {
+	if stats.ignore == nil {
+		return []ruleStat{}
+	}
+
+	out := make([]ruleStat, len(stats.ignore.rules))
+	for i, r := range stats.ignore.rules {
+		out[i] = ruleStat{Rule: r.String(), Ignored: r.count.Load()}
+	}
+
+	return out
 }
 
 func round1(f float64) float64 {

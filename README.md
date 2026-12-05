@@ -781,12 +781,24 @@ Flags:
   -table string     table to insert into (default "ctlogs.certs")
   -batch int        rows per insert (default 5000)
   -flush duration   insert a partial batch after this long (default 5s)
+  -ignore field=value
+                    ignore certificates where field=value; repeat for more rules, none for no rules
+                    (fields: issuer_cn, ca_owner, subject_cn, subject_o, ct_log_url, reg_domain)
+                    (default issuer_cn=Merge Delay Intermediate 1)
   -dedup int        remember this many recent serial numbers and drop repeated certificates; 0 to disable (default 2000000)
   -listen string    address for the status page and /metrics; empty to disable (default "127.0.0.1:9180")
   -version          print the version and exit
 ```
 
 It sends batches over ClickHouse's HTTP interface in the RowBinaryWithNamesAndTypes format, so it needs no ClickHouse client library. Each insert declares the column types it sends, and ClickHouse refuses it unless they match the table exactly, so a table from an older version of the schema is reported at startup with the column that differs (`CREATE TABLE IF NOT EXISTS` does not change a table that already exists).
+
+Certificates matching an `-ignore` rule are dropped before anything else and never reach the database. By default the only rule is `issuer_cn=Merge Delay Intermediate 1`, the issuer of the test certificates Google uses to measure CT logs' merge delay. The first `-ignore` flag replaces the default, so include it again if you want to keep it as well as your own rules; `-ignore none` turns ignoring off:
+
+```
+certstream-clickhouse -ignore "issuer_cn=Merge Delay Intermediate 1" -ignore "ca_owner=Example CA" -ignore reg_domain=example.com ...
+```
+
+A rule matches when the field equals the value exactly; `reg_domain` matches if any of the certificate's registrable domains does, ignoring case. The rules are logged at startup, and the number of certificates each one has ignored is on the status page (hover over the Ignored total), in `/stats.json` and in the `certstream_clickhouse_ignored_total{rule="..."}` metric.
 
 Each certificate usually reaches the stream several times: as a precertificate and often as a final certificate, each logged in two or more CT logs, mostly within minutes. The table keeps one row per serial number anyway, but every copy sent is stored until ClickHouse merges it away. The loader remembers the last `-dedup` serial numbers (about 38 bytes each, so about 75 MB at the default) and drops repeats before inserting; copies arriving later still collapse in ClickHouse. A failed insert's serial numbers are forgotten, so a later copy is inserted instead.
 
@@ -799,12 +811,13 @@ GRANT INSERT ON ctlogs.certs TO loader;
 It checks the connection, credentials and table at startup by inserting no rows. It reconnects to the websocket if the connection drops, retries a failed insert three times, and inserts what it has buffered when stopped with Ctrl-C or SIGTERM. Every minute it logs a status line:
 
 ```
-received 14811 (247/s), inserted 14031 (239/s), duplicates 332, pending 448, skipped 0, failed 0, queue 0/20000, lag 0.3s
+received 14811 (247/s), inserted 14021 (239/s), ignored 10, duplicates 332, pending 448, skipped 0, failed 0, queue 0/20000, lag 0.3s
 ```
 
 - **received**: certificates read from the websocket. **inserted**: rows ClickHouse has accepted. The totals are since start; the rates are over the last minute.
+- **ignored**: certificates matching an `-ignore` rule, dropped on purpose.
 - **duplicates**: repeats of a recently seen serial number, dropped by the `-dedup` filter.
-- **pending**: received but not yet inserted, because they are waiting in the queue, in the batch being built (sent at `-batch` rows or every `-flush`), or in an insert still running. A gap between received and inserted, beyond duplicates, skipped and failed, is these rows.
+- **pending**: received but not yet inserted, because they are waiting in the queue, in the batch being built (sent at `-batch` rows or every `-flush`), or in an insert still running. A gap between received and inserted, beyond ignored, duplicates, skipped and failed, is these rows.
 - **skipped**: entries the table would reject (see below), dropped on purpose. **failed**: rows lost because an insert still failed after three retries.
 - **queue**: rows waiting for the inserter, out of 4 × `-batch`. A queue that stays full means ClickHouse is not keeping up. The loader then stops reading, and the server drops messages for it once its own client buffer is full; those drops are not visible to the loader.
 - **lag**: time from the server seeing the newest certificate in the last batch to that batch being inserted.
