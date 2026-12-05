@@ -17,10 +17,10 @@ import (
 //
 // A certificate counts as received when it is read from the websocket, and
 // as inserted only once ClickHouse has accepted the batch holding it. The
-// difference, less skipped and failed, is pending: rows waiting in the queue,
-// in the batch being built, or in an insert that is still running.
+// difference, less duplicates, skipped and failed, is pending: rows waiting
+// in the queue, in the batch being built, or in an insert still running.
 var stats struct {
-	received, inserted, skipped, failed atomic.Int64
+	received, inserted, duplicates, skipped, failed atomic.Int64
 
 	inserts      atomic.Int64 // batches inserted
 	insertErrors atomic.Int64 // failed insert attempts, including those retried
@@ -35,7 +35,7 @@ var stats struct {
 
 	lastError atomic.Pointer[errorInfo]
 
-	queueLen, queueCap func() int
+	queueLen, queueCap, dedupSize func() int
 }
 
 type errorInfo struct {
@@ -48,7 +48,7 @@ func recordError(err error) {
 }
 
 func pending() int64 {
-	return stats.received.Load() - stats.skipped.Load() - stats.inserted.Load() - stats.failed.Load()
+	return stats.received.Load() - stats.duplicates.Load() - stats.skipped.Load() - stats.inserted.Load() - stats.failed.Load()
 }
 
 var insertDuration = metrics.NewHistogram("certstream_clickhouse_insert_duration_seconds")
@@ -59,6 +59,7 @@ func init() {
 
 	gauge(`certstream_clickhouse_certificates_total{state="received"}`, counter(&stats.received))
 	gauge(`certstream_clickhouse_certificates_total{state="inserted"}`, counter(&stats.inserted))
+	gauge(`certstream_clickhouse_certificates_total{state="duplicate"}`, counter(&stats.duplicates))
 	gauge(`certstream_clickhouse_certificates_total{state="skipped"}`, counter(&stats.skipped))
 	gauge(`certstream_clickhouse_certificates_total{state="failed"}`, counter(&stats.failed))
 	gauge(`certstream_clickhouse_certificates_pending`, func() float64 { return float64(pending()) })
@@ -74,6 +75,7 @@ func init() {
 	})
 	gauge(`certstream_clickhouse_queue_length`, func() float64 { return float64(stats.queueLen()) })
 	gauge(`certstream_clickhouse_queue_capacity`, func() float64 { return float64(stats.queueCap()) })
+	gauge(`certstream_clickhouse_dedup_entries`, func() float64 { return float64(stats.dedupSize()) })
 	gauge(`certstream_clickhouse_last_insert_timestamp_seconds`, func() float64 {
 		return float64(stats.lastInsertAt.Load()) / 1000
 	})
@@ -148,8 +150,8 @@ func monitor(stop <-chan struct{}) {
 
 			if i%int(time.Minute/sampleEvery) == 0 {
 				rr, ir := rates(time.Minute)
-				log.Printf("received %d (%.0f/s), inserted %d (%.0f/s), pending %d, skipped %d, failed %d, queue %d/%d, lag %.1fs",
-					stats.received.Load(), rr, stats.inserted.Load(), ir, pending(),
+				log.Printf("received %d (%.0f/s), inserted %d (%.0f/s), duplicates %d, pending %d, skipped %d, failed %d, queue %d/%d, lag %.1fs",
+					stats.received.Load(), rr, stats.inserted.Load(), ir, stats.duplicates.Load(), pending(),
 					stats.skipped.Load(), stats.failed.Load(), stats.queueLen(), stats.queueCap(),
 					float64(stats.lastLag.Load())/1000)
 			}
@@ -168,6 +170,8 @@ type status struct {
 	Reconnects     int64      `json:"reconnects"`
 	Received       int64      `json:"received"`
 	Inserted       int64      `json:"inserted"`
+	Duplicates     int64      `json:"duplicates"`
+	DedupEntries   int        `json:"dedup_entries"`
 	Skipped        int64      `json:"skipped"`
 	Failed         int64      `json:"failed"`
 	Pending        int64      `json:"pending"`
@@ -211,6 +215,7 @@ func serveStatus(addr, wsURL, table string, batchSize int) {
 			Connected: stats.connected.Load(), ConnectedSince: stats.connectedSince.Load(),
 			Reconnects: stats.reconnects.Load(),
 			Received:   stats.received.Load(), Inserted: stats.inserted.Load(),
+			Duplicates: stats.duplicates.Load(), DedupEntries: stats.dedupSize(),
 			Skipped: stats.skipped.Load(), Failed: stats.failed.Load(), Pending: pending(),
 			ReceivedRate: round1(rr), InsertedRate: round1(ir),
 			Inserts: stats.inserts.Load(), InsertErrors: stats.insertErrors.Load(),

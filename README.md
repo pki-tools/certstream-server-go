@@ -781,16 +781,14 @@ Flags:
   -table string     table to insert into (default "ctlogs.certs")
   -batch int        rows per insert (default 5000)
   -flush duration   insert a partial batch after this long (default 5s)
+  -dedup int        remember this many recent serial numbers and drop repeated certificates; 0 to disable (default 2000000)
   -listen string    address for the status page and /metrics; empty to disable (default "127.0.0.1:9180")
   -version          print the version and exit
 ```
 
-It sends batches over ClickHouse's HTTP interface in the RowBinaryWithNamesAndTypes format, so it needs no ClickHouse client library. Each insert declares the column types it sends, and ClickHouse refuses it unless they match the table exactly. A `ctlogs.certs` created from an earlier version of the schema, where `issuer_ki` was `FixedString(20)`, is reported at startup as `Type of 'issuer_ki' must be FixedString(20), not String`; `CREATE TABLE IF NOT EXISTS` does not change a table that already exists. Convert the column in place, which keeps the existing values:
+It sends batches over ClickHouse's HTTP interface in the RowBinaryWithNamesAndTypes format, so it needs no ClickHouse client library. Each insert declares the column types it sends, and ClickHouse refuses it unless they match the table exactly, so a table from an older version of the schema is reported at startup with the column that differs (`CREATE TABLE IF NOT EXISTS` does not change a table that already exists).
 
-```sql
-ALTER TABLE ctlogs.certs MODIFY COLUMN issuer_ki String;
-```
-
+Each certificate usually reaches the stream several times: as a precertificate and often as a final certificate, each logged in two or more CT logs, mostly within minutes. The table keeps one row per serial number anyway, but every copy sent is stored until ClickHouse merges it away. The loader remembers the last `-dedup` serial numbers (about 38 bytes each, so about 75 MB at the default) and drops repeats before inserting; copies arriving later still collapse in ClickHouse. A failed insert's serial numbers are forgotten, so a later copy is inserted instead.
 
 The schema's materialized views fill the lookup and stats tables with the privileges of the user who created them (`SQL SECURITY DEFINER`), so the loader's user needs only:
 
@@ -801,11 +799,12 @@ GRANT INSERT ON ctlogs.certs TO loader;
 It checks the connection, credentials and table at startup by inserting no rows. It reconnects to the websocket if the connection drops, retries a failed insert three times, and inserts what it has buffered when stopped with Ctrl-C or SIGTERM. Every minute it logs a status line:
 
 ```
-received 14811 (247/s), inserted 14363 (239/s), pending 448, skipped 0, failed 0, queue 0/20000, lag 0.3s
+received 14811 (247/s), inserted 14031 (239/s), duplicates 332, pending 448, skipped 0, failed 0, queue 0/20000, lag 0.3s
 ```
 
 - **received**: certificates read from the websocket. **inserted**: rows ClickHouse has accepted. The totals are since start; the rates are over the last minute.
-- **pending**: received but not yet inserted, because they are waiting in the queue, in the batch being built (sent at `-batch` rows or every `-flush`), or in an insert still running. A gap between received and inserted with nothing skipped or failed is these rows.
+- **duplicates**: repeats of a recently seen serial number, dropped by the `-dedup` filter.
+- **pending**: received but not yet inserted, because they are waiting in the queue, in the batch being built (sent at `-batch` rows or every `-flush`), or in an insert still running. A gap between received and inserted, beyond duplicates, skipped and failed, is these rows.
 - **skipped**: entries the table would reject (see below), dropped on purpose. **failed**: rows lost because an insert still failed after three retries.
 - **queue**: rows waiting for the inserter, out of 4 × `-batch`. A queue that stays full means ClickHouse is not keeping up. The loader then stops reading, and the server drops messages for it once its own client buffer is full; those drops are not visible to the loader.
 - **lag**: time from the server seeing the newest certificate in the last batch to that batch being inserted.
@@ -817,7 +816,8 @@ Notes on the mapping:
 - `san_identities` is `all_domains`: the DNS names in the SAN extension plus the subject CN if it is not among them. IP-address and email SANs are not included.
 - `subject_extra` holds `L`, `OU`, `street`, `postalCode` and `serialNumber` when present. Email addresses and unrecognised attributes are not in the stream.
 - `key_type`/`key_size` split certstream's key type, so `RSA2048` becomes `RSA` and 2048. Keys certstream reports as `Unknown`, including Ed25519, get size 0.
-- Entries that would break the table's CHECK constraints (`not_after` in 2061 or later, `not_before` after `not_after`) are skipped, as are those with `not_before` before 1970. One such row would make ClickHouse reject the whole batch.
+- `serial_number` is stored as raw bytes; show it with `lower(hex(serial_number))` and search with `serial_number = unhex('...')`. `issuer_ki` is raw bytes too.
+- Entries with dates a ClickHouse `DateTime` cannot hold (before 1970 or after February 2106) are skipped, as are negative serial numbers, which are invalid and which certstream cannot represent in hex.
 - The password given with `-password` is visible to other local users in the process list.
 
 ---

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -38,15 +39,14 @@ import (
 
 var version = "dev"
 
-// maxNotAfter mirrors the table's chk_not_after_bounded constraint. A single
-// row that breaks a CHECK constraint makes ClickHouse reject the whole
-// insert, so such rows are dropped here instead.
-var maxNotAfter = time.Date(2061, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+// maxDateTime is the latest time a ClickHouse DateTime can hold, in
+// February 2106. Certificates with dates outside 1970 to 2106 are skipped.
+const maxDateTime = math.MaxUint32
 
 // row holds one certificate's values for the columns in columns.
 type row struct {
 	Fingerprint   []byte // 32 raw bytes
-	SerialNumber  string
+	SerialNumber  []byte // raw bytes
 	CTLogURL      string
 	CTLogIndex    uint64
 	IssuerKI      []byte // raw bytes, any length
@@ -65,18 +65,18 @@ type row struct {
 	SANIdentities []string
 	RegDomains    []string
 	SANCount      int
-	SingleSANs    int
 	WildcardSANs  int
 	Validation    int8 // validation_type's Enum8 value
 	CertType      string
 	IsCA          bool
 
 	Seen float64 // when the server saw the entry, unix seconds; not inserted
+	key  uint64  // hash of the serial number, for the duplicate filter; not inserted
 }
 
 // columns lists the columns the loader sends, in the order appendRow writes
-// them, with their types in ct_db_schema.sql. ClickHouse fills in the
-// columns not listed: ingested_at and lifetime_days.
+// them, with their types in ct_db_schema.sql. single_sans is computed by
+// ClickHouse from san_count and wildcard_sans.
 //
 // The types are sent in a header with every insert, and ClickHouse refuses
 // the insert unless each one matches the table's column type exactly. Plain
@@ -85,32 +85,29 @@ type row struct {
 // read with the wrong layout, giving "Cannot read all data" or "Too large
 // string size" instead of an error that names the column.
 var columns = []struct{ name, typ string }{
-	{"fingerprint_sha256", "FixedString(32)"},
+	{"not_before", "DateTime('UTC')"},
 	{"serial_number", "String"},
+	{"not_after", "DateTime('UTC')"},
+	{"fingerprint_sha256", "FixedString(32)"},
 	{"ct_log_url", "LowCardinality(String)"},
 	{"ct_log_index", "UInt64"},
-	{"issuer_ki", "String"},
+	{"issuer_ki", "LowCardinality(String)"},
 	{"issuer_cn", "LowCardinality(String)"},
 	{"ca_owner", "LowCardinality(String)"},
-	{"not_before", "DateTime('UTC')"},
-	{"not_after", "DateTime('UTC')"},
-	{"nb_date", "Date"},
-	{"na_date", "Date"},
-	{"subject_c", "LowCardinality(String)"},
 	{"subject_cn", "String"},
-	{"subject_o", "String"},
+	{"subject_c", "LowCardinality(String)"},
 	{"subject_st", "LowCardinality(String)"},
-	{"subject_extra", "Map(String, String)"},
+	{"subject_o", "String"},
+	{"subject_extra", "Map(LowCardinality(String), String)"},
 	{"key_type", "LowCardinality(String)"},
 	{"key_size", "UInt16"},
 	{"sig_alg", "LowCardinality(String)"},
 	{"san_identities", "Array(String)"},
 	{"reg_domains", "Array(String)"},
 	{"san_count", "UInt16"},
-	{"single_sans", "UInt16"},
 	{"wildcard_sans", "UInt16"},
-	{"validation_type", "Enum8('unknown' = 0, 'dv' = 1, 'ov' = 2, 'ev' = 3, 'iv' = 4)"},
 	{"cert_type", "LowCardinality(String)"},
+	{"validation_type", "Enum8('unknown' = 0, 'dv' = 1, 'ov' = 2, 'ev' = 3, 'iv' = 4)"},
 	{"is_ca", "Bool"},
 }
 
@@ -147,21 +144,19 @@ var validationTypes = map[string]int8{"dv": 1, "ov": 2, "ev": 3, "iv": 4} // any
 // a map is an array of key/value pairs. Unlike JSON, it carries the raw bytes
 // that FixedString(32) and issuer_ki hold without any conversion.
 func appendRow(b []byte, r *row) []byte {
+	b = binary.LittleEndian.AppendUint32(b, uint32(r.NotBefore)) // DateTime
+	b = appendString(b, string(r.SerialNumber))
+	b = binary.LittleEndian.AppendUint32(b, uint32(r.NotAfter))
 	b = append(b, r.Fingerprint...)
-	b = appendString(b, r.SerialNumber)
 	b = appendString(b, r.CTLogURL)
 	b = binary.LittleEndian.AppendUint64(b, r.CTLogIndex)
-	b = appendString(b, string(r.IssuerKI))
+	b = appendString(b, string(r.IssuerKI)) // LowCardinality is sent as its plain type
 	b = appendString(b, r.IssuerCN)
 	b = appendString(b, r.CAOwner)
-	b = binary.LittleEndian.AppendUint32(b, uint32(r.NotBefore)) // DateTime
-	b = binary.LittleEndian.AppendUint32(b, uint32(r.NotAfter))
-	b = binary.LittleEndian.AppendUint16(b, uint16(r.NotBefore/86400)) // Date, days since 1970
-	b = binary.LittleEndian.AppendUint16(b, uint16(r.NotAfter/86400))
-	b = appendString(b, r.SubjectC)
 	b = appendString(b, r.SubjectCN)
-	b = appendString(b, r.SubjectO)
+	b = appendString(b, r.SubjectC)
 	b = appendString(b, r.SubjectST)
+	b = appendString(b, r.SubjectO)
 
 	b = binary.AppendUvarint(b, uint64(len(r.SubjectExtra)))
 	for k, v := range r.SubjectExtra {
@@ -175,10 +170,9 @@ func appendRow(b []byte, r *row) []byte {
 	b = appendStrings(b, r.SANIdentities)
 	b = appendStrings(b, r.RegDomains)
 	b = binary.LittleEndian.AppendUint16(b, uint16(r.SANCount))
-	b = binary.LittleEndian.AppendUint16(b, uint16(r.SingleSANs))
 	b = binary.LittleEndian.AppendUint16(b, uint16(r.WildcardSANs))
-	b = append(b, byte(r.Validation))
 	b = appendString(b, r.CertType)
+	b = append(b, byte(r.Validation))
 
 	if r.IsCA {
 		return append(b, 1)
@@ -209,6 +203,7 @@ func main() {
 	table := flag.String("table", "ctlogs.certs", "table to insert into")
 	batchSize := flag.Int("batch", 5000, "rows per insert")
 	flushEvery := flag.Duration("flush", 5*time.Second, "insert a partial batch after this long")
+	dedupSize := flag.Int("dedup", 2000000, "remember this many recent serial numbers and drop repeated certificates; 0 to disable")
 	listen := flag.String("listen", "127.0.0.1:9180", "address for the status page and /metrics; empty to disable")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
@@ -241,38 +236,40 @@ func main() {
 
 	rows := make(chan row, *batchSize*4)
 	done := make(chan struct{})
+	dd := newDedup(*dedupSize)
 
 	stats.queueLen = func() int { return len(rows) }
 	stats.queueCap = func() int { return cap(rows) }
+	stats.dedupSize = dd.size
 
 	if *listen != "" {
 		go serveStatus(*listen, *wsURL, *table, *batchSize)
 	}
 
 	go func() {
-		insertLoop(ch, rows, *batchSize, *flushEvery)
+		insertLoop(ch, rows, *batchSize, *flushEvery, dd)
 		close(done)
 	}()
 
 	go monitor(done)
 
-	readLoop(ctx, *wsURL, rows)
+	readLoop(ctx, *wsURL, rows, dd)
 	close(rows)
 	<-done // the remaining rows are inserted before exiting
 
-	log.Printf("stopped: received %d, inserted %d, skipped %d, failed %d",
-		stats.received.Load(), stats.inserted.Load(), stats.skipped.Load(), stats.failed.Load())
+	log.Printf("stopped: received %d, inserted %d, duplicates %d, skipped %d, failed %d",
+		stats.received.Load(), stats.inserted.Load(), stats.duplicates.Load(), stats.skipped.Load(), stats.failed.Load())
 }
 
 // readLoop reads from the websocket until ctx is cancelled, reconnecting
 // with a growing delay whenever the connection drops.
-func readLoop(ctx context.Context, wsURL string, rows chan<- row) {
+func readLoop(ctx context.Context, wsURL string, rows chan<- row, dd *dedup) {
 	backoff := time.Second
 
 	for ctx.Err() == nil {
 		start := time.Now()
 
-		err := readConnection(ctx, wsURL, rows)
+		err := readConnection(ctx, wsURL, rows, dd)
 		stats.connected.Store(false)
 
 		if ctx.Err() != nil {
@@ -298,7 +295,7 @@ func readLoop(ctx context.Context, wsURL string, rows chan<- row) {
 	}
 }
 
-func readConnection(ctx context.Context, wsURL string, rows chan<- row) error {
+func readConnection(ctx context.Context, wsURL string, rows chan<- row, dd *dedup) error {
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return err
@@ -332,6 +329,11 @@ func readConnection(ctx context.Context, wsURL string, rows chan<- row) error {
 			continue
 		}
 
+		if dd.seen(&r) {
+			stats.duplicates.Add(1)
+			continue
+		}
+
 		select {
 		case rows <- r:
 		case <-ctx.Done():
@@ -350,7 +352,14 @@ func toRow(d *models.Data) (row, bool) {
 		return row{}, false // also catches the domains-only stream, which has no certificate fields
 	}
 
-	if c.SerialNumber == "" || c.NotBefore < 0 || c.NotAfter >= maxNotAfter || c.NotBefore > c.NotAfter {
+	// Hex of the serial's magnitude; a negative serial (invalid, but it
+	// happens) arrives malformed and is skipped.
+	serial, err := hex.DecodeString(c.SerialNumber)
+	if err != nil || len(serial) == 0 {
+		return row{}, false
+	}
+
+	if c.NotBefore < 0 || c.NotBefore > maxDateTime || c.NotAfter < 0 || c.NotAfter > maxDateTime {
 		return row{}, false
 	}
 
@@ -363,7 +372,7 @@ func toRow(d *models.Data) (row, bool) {
 
 	r := row{
 		Fingerprint:   fingerprint,
-		SerialNumber:  c.SerialNumber,
+		SerialNumber:  serial,
 		CTLogURL:      d.Source.URL,
 		CTLogIndex:    d.CertIndex,
 		IssuerKI:      issuerKI,
@@ -382,7 +391,6 @@ func toRow(d *models.Data) (row, bool) {
 		SANIdentities: c.AllDomains,
 		RegDomains:    c.AllRegDomains,
 		SANCount:      clamp16(c.CertTypeExt.SANCount),
-		SingleSANs:    clamp16(c.CertTypeExt.SingleSANCount),
 		WildcardSANs:  clamp16(c.CertTypeExt.WildcardSANCount),
 		Validation:    validationTypes[strings.ToLower(c.ValidationType)],
 		CertType:      c.CertType,
@@ -450,11 +458,12 @@ func splitKeyType(s string) (string, int) {
 }
 
 // insertLoop batches rows and inserts them until rows is closed.
-func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.Duration) {
+func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.Duration, dd *dedup) {
 	hdr := header()
 	buf := append([]byte(nil), hdr...)
 	n := 0
 	newestSeen := 0.0
+	keys := make([]uint64, 0, batchSize)
 
 	ticker := time.NewTicker(flushEvery)
 	defer ticker.Stop()
@@ -473,6 +482,7 @@ func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.
 		if err != nil {
 			log.Printf("insert of %d rows failed, dropping them: %v", n, err)
 			stats.failed.Add(int64(n))
+			dd.forget(keys) // so another copy of these certificates is not dropped as a repeat
 		} else {
 			insertDuration.Update(took.Seconds())
 			stats.inserted.Add(int64(n))
@@ -489,6 +499,7 @@ func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.
 		buf = buf[:len(hdr)]
 		n = 0
 		newestSeen = 0
+		keys = keys[:0]
 	}
 
 	for {
@@ -502,6 +513,7 @@ func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.
 			buf = appendRow(buf, &r)
 			n++
 			newestSeen = max(newestSeen, r.Seen)
+			keys = append(keys, r.key)
 			if n >= batchSize {
 				flush()
 			}

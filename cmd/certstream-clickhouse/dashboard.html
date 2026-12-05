@@ -76,6 +76,7 @@
       <table>
         <tr><td>Received</td><td id="t-received">–</td></tr>
         <tr><td>Inserted</td><td id="t-inserted">–</td></tr>
+        <tr><td>Duplicates dropped</td><td id="t-duplicates">–</td></tr>
         <tr><td>Skipped</td><td id="t-skipped">–</td></tr>
         <tr><td>Failed</td><td id="t-failed">–</td></tr>
         <tr><td>Batches inserted</td><td id="t-inserts">–</td></tr>
@@ -153,7 +154,7 @@ async function refresh() {
   $("queue").className = "value" + (q > 0.8 ? " badt" : q > 0.5 ? " warn" : "");
   $("qbar").style.width = (q * 100).toFixed(1) + "%";
 
-  for (const k of ["received", "inserted", "skipped", "failed", "inserts", "reconnects"]) $("t-" + k).textContent = fmt(s[k]);
+  for (const k of ["received", "inserted", "duplicates", "skipped", "failed", "inserts", "reconnects"]) $("t-" + k).textContent = fmt(s[k]);
   $("t-errors").textContent = fmt(s.insert_errors);
   $("t-failed").className = s.failed ? "badt" : "";
   $("t-uptime").textContent = dur(s.now - s.started);
