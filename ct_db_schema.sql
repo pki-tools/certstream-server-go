@@ -128,7 +128,7 @@ ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(not_after)
 ORDER BY (not_before, serial_number)
 SETTINGS
-    storage_policy = 'main_disk',
+    storage_policy = 'default',
     min_age_to_force_merge_seconds = 14400,
     min_age_to_force_merge_on_partition_only = 1;
 
@@ -160,7 +160,7 @@ ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(na_date)
 ORDER BY (fqdn_rev, not_before, serial_number)
 SETTINGS
-    storage_policy = 'main_disk',
+    storage_policy = 'default',
     min_age_to_force_merge_seconds = 14400,
     min_age_to_force_merge_on_partition_only = 1;
 
@@ -169,12 +169,12 @@ TO ctlogs.cert_fqdns
 DEFINER = CURRENT_USER SQL SECURITY DEFINER
 AS
 SELECT
-    arrayStringConcat(arrayReverse(splitByChar('.', lower(san))), '.') AS fqdn_rev,
+    -- arrayJoin gives one row per element, like an ARRAY JOIN clause.
+    arrayStringConcat(arrayReverse(splitByChar('.', lower(arrayJoin(san_identities)))), '.') AS fqdn_rev,
     not_before,
     serial_number,
     toDate(not_after) AS na_date
-FROM ctlogs.certs
-ARRAY JOIN san_identities AS san;
+FROM ctlogs.certs;
 
 -- =============================================================================
 -- Section 3: ctlogs.cert_reg_domains - lookup and counts by registrable domain
@@ -199,7 +199,7 @@ ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(na_date)
 ORDER BY (reg_domain, not_before, serial_number)
 SETTINGS
-    storage_policy = 'main_disk',
+    storage_policy = 'default',
     min_age_to_force_merge_seconds = 14400,
     min_age_to_force_merge_on_partition_only = 1;
 
@@ -208,14 +208,13 @@ TO ctlogs.cert_reg_domains
 DEFINER = CURRENT_USER SQL SECURITY DEFINER
 AS
 SELECT
-    lower(reg_domain) AS reg_domain,
+    lower(arrayJoin(reg_domains)) AS reg_domain,  -- one row per element
     not_before,
     serial_number,
     toDate(not_after) AS na_date,
     issuer_cn,
     ca_owner
-FROM ctlogs.certs
-ARRAY JOIN reg_domains AS reg_domain;
+FROM ctlogs.certs;
 
 -- =============================================================================
 -- Section 4: ctlogs.cert_orgs - lookup and counts by subject organisation
@@ -239,7 +238,7 @@ ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(na_date)
 ORDER BY (subject_o, not_before, serial_number)
 SETTINGS
-    storage_policy = 'main_disk',
+    storage_policy = 'default',
     min_age_to_force_merge_seconds = 14400,
     min_age_to_force_merge_on_partition_only = 1;
 
@@ -289,7 +288,7 @@ CREATE TABLE IF NOT EXISTS ctlogs.cert_stats_daily
 )
 ENGINE = AggregatingMergeTree
 ORDER BY (nb_date, ca_owner, issuer_cn, validation_type)
-SETTINGS storage_policy = 'main_disk';
+SETTINGS storage_policy = 'default';
 
 CREATE MATERIALIZED VIEW IF NOT EXISTS ctlogs.mv_cert_stats_daily
 TO ctlogs.cert_stats_daily
@@ -433,13 +432,13 @@ GROUP BY nb_date, ca_owner, issuer_cn, validation_type;
 -- WHERE toYYYYMM(not_after) = 202701.
 --
 --   INSERT INTO ctlogs.cert_fqdns
---   SELECT arrayStringConcat(arrayReverse(splitByChar('.', lower(san))), '.'),
+--   SELECT arrayStringConcat(arrayReverse(splitByChar('.', lower(arrayJoin(san_identities)))), '.'),
 --          not_before, serial_number, toDate(not_after)
---   FROM ctlogs.certs ARRAY JOIN san_identities AS san;
+--   FROM ctlogs.certs;
 --
 --   INSERT INTO ctlogs.cert_reg_domains
---   SELECT lower(d), not_before, serial_number, toDate(not_after), issuer_cn, ca_owner
---   FROM ctlogs.certs ARRAY JOIN reg_domains AS d;
+--   SELECT lower(arrayJoin(reg_domains)), not_before, serial_number, toDate(not_after), issuer_cn, ca_owner
+--   FROM ctlogs.certs;
 --
 --   INSERT INTO ctlogs.cert_orgs
 --   SELECT subject_o, not_before, serial_number, toDate(not_after), issuer_cn, ca_owner
