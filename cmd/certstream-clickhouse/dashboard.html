@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>certstream-clickhouse</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --text: #1c2430; --muted: #667085; --line: #e4e7ec;
+    --ok: #12805c; --bad: #c0362c; --warn: #b26b00; --a: #2f6fdb; --b: #9aa4b2;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #11151b; --panel: #191f27; --text: #e6e9ee; --muted: #98a2b3; --line: #2a323d;
+      --ok: #3ccf91; --bad: #ff6b5e; --warn: #f0b43c; --a: #6d9eff; --b: #5d6878;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 20px 16px 40px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; margin-bottom: 16px; }
+  h1 { font-size: 18px; margin: 0; }
+  .sub { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; border: 1px solid var(--line); background: var(--panel); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .ok .dot { background: var(--ok); } .bad .dot { background: var(--bad); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .label { color: var(--muted); font-size: 12px; }
+  .value { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .note { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .bar { height: 6px; background: var(--line); border-radius: 3px; margin-top: 8px; overflow: hidden; }
+  .bar > div { height: 100%; width: 0; background: var(--a); }
+  section { margin-top: 14px; }
+  h2 { font-size: 13px; margin: 0 0 8px; color: var(--muted); font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  td { padding: 4px 0; border-bottom: 1px solid var(--line); }
+  td:last-child { text-align: right; font-weight: 600; }
+  tr:last-child td { border-bottom: 0; }
+  .two { display: grid; grid-template-columns: 1fr; gap: 10px; }
+  @media (min-width: 760px) { .two { grid-template-columns: 2fr 1fr; } }
+  svg { width: 100%; height: 180px; display: block; }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .legend i { display: inline-block; width: 10px; height: 3px; vertical-align: middle; margin-right: 5px; }
+  .err.recent { border-color: var(--bad); }
+  .err pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+  .warn { color: var(--warn); } .badt { color: var(--bad); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>certstream-clickhouse</h1>
+    <span id="conn" class="pill"><span class="dot"></span><span>Loading…</span></span>
+    <span class="sub" id="where"></span>
+  </header>
+
+  <div class="grid">
+    <div class="card"><div class="label">Inserted / s <span class="note">(1 min)</span></div><div class="value" id="irate">–</div><div class="note" id="rrate"></div></div>
+    <div class="card"><div class="label">Pending</div><div class="value" id="pending">–</div><div class="note">received, not yet inserted</div></div>
+    <div class="card"><div class="label">Lag</div><div class="value" id="lag">–</div><div class="note">server saw it → inserted</div></div>
+    <div class="card"><div class="label">Last insert</div><div class="value" id="lastins">–</div><div class="note" id="lastdur"></div></div>
+    <div class="card"><div class="label">Queue</div><div class="value" id="queue">–</div><div class="bar"><div id="qbar"></div></div></div>
+  </div>
+
+  <section class="two">
+    <div class="card">
+      <h2>Certificates per second, last 30 minutes</h2>
+      <svg id="chart" viewBox="0 0 600 180" preserveAspectRatio="none" role="img" aria-label="Rate chart"></svg>
+      <div class="legend"><span><i style="background:var(--a)"></i>inserted</span><span><i style="background:var(--b)"></i>received</span><span id="peak"></span></div>
+    </div>
+    <div class="card">
+      <h2>Totals since start</h2>
+      <table>
+        <tr><td>Received</td><td id="t-received">–</td></tr>
+        <tr><td>Inserted</td><td id="t-inserted">–</td></tr>
+        <tr><td>Skipped</td><td id="t-skipped">–</td></tr>
+        <tr><td>Failed</td><td id="t-failed">–</td></tr>
+        <tr><td>Batches inserted</td><td id="t-inserts">–</td></tr>
+        <tr><td>Insert errors (incl. retried)</td><td id="t-errors">–</td></tr>
+        <tr><td>Websocket reconnect attempts</td><td id="t-reconnects">–</td></tr>
+        <tr><td>Uptime</td><td id="t-uptime">–</td></tr>
+      </table>
+    </div>
+  </section>
+
+  <section id="errbox" class="card err" hidden>
+    <h2>Last error <span class="note" id="errwhen"></span></h2>
+    <pre id="errmsg"></pre>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const fmt = n => Math.round(n).toLocaleString();
+function dur(ms) {
+  if (ms < 1000) return ms + " ms";
+  const s = ms / 1000;
+  if (s < 60) return s.toFixed(s < 10 ? 1 : 0) + " s";
+  if (s < 3600) return Math.floor(s / 60) + "m " + Math.floor(s % 60) + "s";
+  if (s < 86400) return Math.floor(s / 3600) + "h " + Math.floor(s % 3600 / 60) + "m";
+  return Math.floor(s / 86400) + "d " + Math.floor(s % 86400 / 3600) + "h";
+}
+
+function chart(history) {
+  const svg = $("chart"), W = 600, H = 180, pad = 4;
+  const rec = [], ins = [];
+  for (let i = 1; i < history.length; i++) {
+    const a = history[i - 1], b = history[i], secs = (b.at - a.at) / 1000;
+    if (secs <= 0) continue;
+    rec.push([b.at, (b.received - a.received) / secs]);
+    ins.push([b.at, (b.inserted - a.inserted) / secs]);
+  }
+  if (rec.length < 2) { svg.innerHTML = ""; $("peak").textContent = "collecting…"; return; }
+  const t0 = rec[0][0], t1 = rec[rec.length - 1][0];
+  const peak = Math.max(1, ...rec.map(p => p[1]), ...ins.map(p => p[1]));
+  const x = t => pad + (t - t0) / Math.max(1, t1 - t0) * (W - 2 * pad);
+  const y = v => H - pad - v / peak * (H - 2 * pad);
+  const path = pts => pts.map((p, i) => (i ? "L" : "M") + x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1)).join("");
+  svg.innerHTML =
+    `<line x1="0" x2="${W}" y1="${y(peak)}" y2="${y(peak)}" stroke="var(--line)" stroke-dasharray="3 3"/>` +
+    `<line x1="0" x2="${W}" y1="${y(0)}" y2="${y(0)}" stroke="var(--line)"/>` +
+    `<path d="${path(rec)}" fill="none" stroke="var(--b)" stroke-width="1.5" vector-effect="non-scaling-stroke"/>` +
+    `<path d="${path(ins)}" fill="none" stroke="var(--a)" stroke-width="2" vector-effect="non-scaling-stroke"/>`;
+  $("peak").textContent = "peak " + fmt(peak) + "/s";
+}
+
+async function refresh() {
+  let s;
+  try {
+    const r = await fetch("stats.json", { cache: "no-store" });
+    s = await r.json();
+  } catch (e) {
+    const c = $("conn"); c.className = "pill bad"; c.lastChild.textContent = "Loader not responding";
+    return;
+  }
+  const c = $("conn");
+  c.className = "pill " + (s.connected ? "ok" : "bad");
+  c.lastChild.textContent = s.connected ? "Connected for " + dur(s.now - s.connected_since) : "Websocket disconnected";
+  $("where").textContent = s.websocket_url + " → " + s.table + " · " + s.version;
+
+  $("irate").textContent = fmt(s.inserted_per_second);
+  $("rrate").textContent = fmt(s.received_per_second) + "/s received";
+  $("pending").textContent = fmt(s.pending);
+  $("lag").textContent = s.last_insert_at ? dur(s.lag_ms) : "–";
+  const ago = s.last_insert_at ? s.now - s.last_insert_at : null;
+  $("lastins").textContent = ago === null ? "never" : dur(ago) + " ago";
+  $("lastins").className = "value" + (ago !== null && ago > 60000 ? " warn" : "");
+  $("lastdur").textContent = s.last_insert_at ? "took " + dur(s.last_insert_ms) + " · batch " + fmt(s.batch_size) : "";
+  const q = s.queue_capacity ? s.queue_length / s.queue_capacity : 0;
+  $("queue").textContent = Math.round(q * 100) + "%";
+  $("queue").className = "value" + (q > 0.8 ? " badt" : q > 0.5 ? " warn" : "");
+  $("qbar").style.width = (q * 100).toFixed(1) + "%";
+
+  for (const k of ["received", "inserted", "skipped", "failed", "inserts", "reconnects"]) $("t-" + k).textContent = fmt(s[k]);
+  $("t-errors").textContent = fmt(s.insert_errors);
+  $("t-failed").className = s.failed ? "badt" : "";
+  $("t-uptime").textContent = dur(s.now - s.started);
+
+  if (s.last_error) {
+    $("errbox").hidden = false;
+    $("errbox").classList.toggle("recent", s.now - s.last_error.at < 300000);
+    $("errwhen").textContent = dur(s.now - s.last_error.at) + " ago";
+    $("errmsg").textContent = s.last_error.message;
+  } else {
+    $("errbox").hidden = true;
+  }
+  chart(s.history || []);
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>

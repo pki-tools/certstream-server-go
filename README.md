@@ -781,6 +781,7 @@ Flags:
   -table string     table to insert into (default "ctlogs.certs")
   -batch int        rows per insert (default 5000)
   -flush duration   insert a partial batch after this long (default 5s)
+  -listen string    address for the status page and /metrics; empty to disable (default "127.0.0.1:9180")
   -version          print the version and exit
 ```
 
@@ -800,7 +801,19 @@ GRANT INSERT ON ctlogs.cert_stats_daily TO loader;
 GRANT INSERT ON ctlogs.suffix_stats_daily TO loader;
 ```
 
-It checks the connection, credentials and table at startup by inserting no rows. It reconnects to the websocket if the connection drops, retries a failed insert three times, and inserts what it has buffered when stopped with Ctrl-C or SIGTERM. Counts of received, inserted, skipped and failed certificates are logged every minute.
+It checks the connection, credentials and table at startup by inserting no rows. It reconnects to the websocket if the connection drops, retries a failed insert three times, and inserts what it has buffered when stopped with Ctrl-C or SIGTERM. Every minute it logs a status line:
+
+```
+received 14811 (247/s), inserted 14363 (239/s), pending 448, skipped 0, failed 0, queue 0/20000, lag 0.3s
+```
+
+- **received**: certificates read from the websocket. **inserted**: rows ClickHouse has accepted. The totals are since start; the rates are over the last minute.
+- **pending**: received but not yet inserted, because they are waiting in the queue, in the batch being built (sent at `-batch` rows or every `-flush`), or in an insert still running. A gap between received and inserted with nothing skipped or failed is these rows.
+- **skipped**: entries the table would reject (see below), dropped on purpose. **failed**: rows lost because an insert still failed after three retries.
+- **queue**: rows waiting for the inserter, out of 4 × `-batch`. A queue that stays full means ClickHouse is not keeping up. The loader then stops reading, and the server drops messages for it once its own client buffer is full; those drops are not visible to the loader.
+- **lag**: time from the server seeing the newest certificate in the last batch to that batch being inserted.
+
+The same figures are on a status page at `http://127.0.0.1:9180/`, which refreshes every two seconds and charts the received and inserted rates for the last 30 minutes. It also shows the websocket connection state, how long the last insert took, and the last error. `/stats.json` returns the page's data, and `/metrics` serves Prometheus metrics (`certstream_clickhouse_certificates_total{state=...}`, `_certificates_pending`, `_queue_length`, `_insert_duration_seconds`, `_insert_errors_total`, `_lag_seconds`, `_websocket_connected` and others, plus process metrics). The page has no authentication, so it listens on localhost by default; use `-listen 0.0.0.0:9180` to reach it from elsewhere, or `-listen ""` to turn it off.
 
 Notes on the mapping:
 

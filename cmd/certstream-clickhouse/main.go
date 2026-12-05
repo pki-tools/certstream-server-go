@@ -28,7 +28,6 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -71,6 +70,8 @@ type row struct {
 	Validation    int8 // validation_type's Enum8 value
 	CertType      string
 	IsCA          bool
+
+	Seen float64 // when the server saw the entry, unix seconds; not inserted
 }
 
 // columns lists the columns the loader sends, in the order appendRow writes
@@ -202,10 +203,6 @@ func appendStrings(b []byte, s []string) []byte {
 	return b
 }
 
-var stats struct {
-	received, inserted, skipped, failed atomic.Int64
-}
-
 func main() {
 	wsURL := flag.String("ws", "ws://127.0.0.1:8080/", "certstream websocket URL (the lite stream is enough)")
 	chURL := flag.String("ch", "http://127.0.0.1:8123", "ClickHouse HTTP(S) URL")
@@ -214,6 +211,7 @@ func main() {
 	table := flag.String("table", "ctlogs.certs", "table to insert into")
 	batchSize := flag.Int("batch", 5000, "rows per insert")
 	flushEvery := flag.Duration("flush", 5*time.Second, "insert a partial batch after this long")
+	listen := flag.String("listen", "127.0.0.1:9180", "address for the status page and /metrics; empty to disable")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
 
@@ -246,12 +244,19 @@ func main() {
 	rows := make(chan row, *batchSize*4)
 	done := make(chan struct{})
 
+	stats.queueLen = func() int { return len(rows) }
+	stats.queueCap = func() int { return cap(rows) }
+
+	if *listen != "" {
+		go serveStatus(*listen, *wsURL, *table, *batchSize)
+	}
+
 	go func() {
 		insertLoop(ch, rows, *batchSize, *flushEvery)
 		close(done)
 	}()
 
-	go logStats(ctx)
+	go monitor(done)
 
 	readLoop(ctx, *wsURL, rows)
 	close(rows)
@@ -270,9 +275,14 @@ func readLoop(ctx context.Context, wsURL string, rows chan<- row) {
 		start := time.Now()
 
 		err := readConnection(ctx, wsURL, rows)
+		stats.connected.Store(false)
+
 		if ctx.Err() != nil {
 			return
 		}
+
+		recordError(fmt.Errorf("websocket: %w", err))
+		stats.reconnects.Add(1)
 
 		if time.Since(start) > time.Minute {
 			backoff = time.Second
@@ -298,6 +308,8 @@ func readConnection(ctx context.Context, wsURL string, rows chan<- row) error {
 	defer conn.Close()
 
 	log.Printf("connected to %s", wsURL)
+	stats.connectedSince.Store(time.Now().UnixMilli())
+	stats.connected.Store(true)
 
 	// Unblock ReadMessage on shutdown.
 	stopClose := context.AfterFunc(ctx, func() { conn.Close() })
@@ -377,6 +389,7 @@ func toRow(d *models.Data) (row, bool) {
 		Validation:    validationTypes[strings.ToLower(c.ValidationType)],
 		CertType:      c.CertType,
 		IsCA:          c.IsCA,
+		Seen:          d.Seen,
 	}
 
 	return r, true
@@ -443,6 +456,7 @@ func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.
 	hdr := header()
 	buf := append([]byte(nil), hdr...)
 	n := 0
+	newestSeen := 0.0
 
 	ticker := time.NewTicker(flushEvery)
 	defer ticker.Stop()
@@ -452,15 +466,31 @@ func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.
 			return
 		}
 
-		if err := ch.insert(buf); err != nil {
+		start := time.Now()
+		err := ch.insert(buf)
+		took := time.Since(start)
+
+		stats.lastInsertDur.Store(took.Milliseconds())
+
+		if err != nil {
 			log.Printf("insert of %d rows failed, dropping them: %v", n, err)
 			stats.failed.Add(int64(n))
 		} else {
+			insertDuration.Update(took.Seconds())
 			stats.inserted.Add(int64(n))
+			stats.inserts.Add(1)
+
+			now := time.Now().UnixMilli()
+			stats.lastInsertAt.Store(now)
+
+			if newestSeen > 0 {
+				stats.lastLag.Store(max(0, now-int64(newestSeen*1000)))
+			}
 		}
 
 		buf = buf[:len(hdr)]
 		n = 0
+		newestSeen = 0
 	}
 
 	for {
@@ -473,6 +503,7 @@ func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.
 
 			buf = appendRow(buf, &r)
 			n++
+			newestSeen = max(newestSeen, r.Seen)
 			if n >= batchSize {
 				flush()
 			}
@@ -502,6 +533,9 @@ func (ch *clickhouse) insert(body []byte) error {
 		if err = ch.exec(context.Background(), ch.query, body); err == nil {
 			return nil
 		}
+
+		stats.insertErrors.Add(1)
+		recordError(fmt.Errorf("insert: %w", err))
 	}
 
 	return err
@@ -532,21 +566,6 @@ func (ch *clickhouse) exec(ctx context.Context, query string, body []byte) error
 	_, _ = io.Copy(io.Discard, resp.Body)
 
 	return nil
-}
-
-func logStats(ctx context.Context) {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			log.Printf("received %d, inserted %d, skipped %d, failed %d",
-				stats.received.Load(), stats.inserted.Load(), stats.skipped.Load(), stats.failed.Load())
-		}
-	}
 }
 
 func str(s *string) string {
