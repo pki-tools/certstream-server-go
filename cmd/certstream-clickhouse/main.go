@@ -40,6 +40,18 @@ import (
 
 var version = "dev"
 
+// idleTimeout is how long the websocket may stay silent, with neither a
+// message nor a ping, before the loader reconnects.
+var idleTimeout = 2 * time.Minute
+
+// setupLogging leaves out the date and time when the output goes to the
+// systemd journal, which records its own timestamps.
+func setupLogging() {
+	if os.Getenv("JOURNAL_STREAM") != "" {
+		log.SetFlags(0)
+	}
+}
+
 // maxDateTime is the latest time a ClickHouse DateTime can hold, in
 // February 2106. Certificates with dates outside 1970 to 2106 are skipped.
 const maxDateTime = math.MaxUint32
@@ -200,10 +212,12 @@ func main() {
 	wsURL := flag.String("ws", "ws://127.0.0.1:8080/", "certstream websocket URL (the lite stream is enough)")
 	chURL := flag.String("ch", "http://127.0.0.1:8123", "ClickHouse HTTP(S) URL")
 	user := flag.String("user", "default", "ClickHouse user")
-	password := flag.String("password", "", "ClickHouse password")
+	password := flag.String("password", "", "ClickHouse password (visible to local users in the process list; see -password-file)")
+	passwordFile := flag.String("password-file", "", "read the ClickHouse password from this file instead of -password")
 	table := flag.String("table", "ctlogs.certs", "table to insert into")
 	batchSize := flag.Int("batch", 5000, "rows per insert")
 	flushEvery := flag.Duration("flush", 5*time.Second, "insert a partial batch after this long")
+	retryFor := flag.Duration("retry-for", 2*time.Minute, "keep retrying a failed insert for this long before dropping the batch")
 	ignore := newIgnoreRules()
 	flag.Var(ignore, "ignore", "ignore certificates where `field=value`; repeat for more rules, none for no rules (fields: issuer_cn, ca_owner, subject_cn, subject_o, ct_log_url, reg_domain)")
 	dedupSize := flag.Int("dedup", 2000000, "remember this many recent serial numbers and drop repeated certificates; 0 to disable")
@@ -216,8 +230,19 @@ func main() {
 		return
 	}
 
+	setupLogging()
+
 	if *batchSize < 1 {
 		log.Fatal("-batch must be at least 1")
+	}
+
+	if *passwordFile != "" {
+		b, err := os.ReadFile(*passwordFile)
+		if err != nil {
+			log.Fatalf("reading -password-file: %v", err)
+		}
+
+		*password = strings.TrimRight(string(b), "\r\n")
 	}
 
 	ch := &clickhouse{
@@ -226,6 +251,7 @@ func main() {
 		password: *password,
 		query:    insertQuery(*table),
 		client:   &http.Client{Timeout: 60 * time.Second},
+		retryFor: *retryFor,
 	}
 
 	// Fail fast on a wrong address, credentials, table name or column type
@@ -260,7 +286,7 @@ func main() {
 	}
 
 	go func() {
-		insertLoop(ch, rows, *batchSize, *flushEvery, dd)
+		insertLoop(ctx, ch, rows, *batchSize, *flushEvery, dd)
 		close(done)
 	}()
 
@@ -324,11 +350,23 @@ func readConnection(ctx context.Context, wsURL string, rows chan<- row, ignore *
 	stopClose := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stopClose()
 
+	// A connection that goes quiet without closing (a server that hung, or
+	// a network path that dropped) would otherwise block ReadMessage for
+	// ever. certstream servers ping every 30 seconds, so give up after
+	// idleTimeout with neither a message nor a ping, and reconnect.
+	_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
+	conn.SetPingHandler(func(data string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
+		return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(10*time.Second))
+	})
+
 	for {
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
 			return err
 		}
+
+		_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
 
 		var entry models.Entry
 		if err := json.Unmarshal(msg, &entry); err != nil || entry.MessageType != "certificate_update" {
@@ -479,7 +517,7 @@ func splitKeyType(s string) (string, int) {
 }
 
 // insertLoop batches rows and inserts them until rows is closed.
-func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.Duration, dd *dedup) {
+func insertLoop(ctx context.Context, ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.Duration, dd *dedup) {
 	hdr := header()
 	buf := append([]byte(nil), hdr...)
 	n := 0
@@ -495,7 +533,7 @@ func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.
 		}
 
 		start := time.Now()
-		err := ch.insert(buf)
+		err := ch.insert(ctx, buf)
 		took := time.Since(start)
 
 		stats.lastInsertDur.Store(took.Milliseconds())
@@ -547,29 +585,46 @@ func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.
 type clickhouse struct {
 	url, user, password, query string
 	client                     *http.Client
+	retryFor                   time.Duration
 }
 
-// insert sends one batch, retrying a few times so that a short ClickHouse
-// restart does not lose data. Retrying is safe: ClickHouse discards a
-// repeated identical insert block, and the table deduplicates anyway.
-func (ch *clickhouse) insert(body []byte) error {
-	var err error
+// insert sends one batch, retrying with a growing delay (up to 15 seconds)
+// for up to retryFor, so that a ClickHouse restart or a network blip does
+// not lose data. While it retries, rows queue up behind it; once the queue
+// is full the loader stops reading, and the server drops messages for it.
+// Once shutdown has begun (ctx is done) it makes one attempt only, so
+// stopping is not held up. Retrying is safe: the table keeps one row per
+// certificate whatever is sent twice.
+func (ch *clickhouse) insert(ctx context.Context, body []byte) error {
+	start := time.Now()
+	wait := time.Second
 
-	for attempt, wait := 0, time.Second; attempt < 4; attempt, wait = attempt+1, wait*2 {
-		if attempt > 0 {
-			log.Printf("insert failed, retrying in %s: %v", wait, err)
-			time.Sleep(wait)
-		}
+	for {
+		err := ch.exec(context.Background(), ch.query, body)
+		if err == nil {
+			if time.Since(start) > wait {
+				log.Printf("insert succeeded after retrying for %s", time.Since(start).Round(time.Second))
+			}
 
-		if err = ch.exec(context.Background(), ch.query, body); err == nil {
 			return nil
 		}
 
 		stats.insertErrors.Add(1)
 		recordError(fmt.Errorf("insert: %w", err))
-	}
 
-	return err
+		if ctx.Err() != nil || time.Since(start)+wait > ch.retryFor {
+			return err
+		}
+
+		log.Printf("insert failed, retrying in %s: %v", wait, err)
+
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+		}
+
+		wait = min(wait*2, 15*time.Second)
+	}
 }
 
 func (ch *clickhouse) exec(ctx context.Context, query string, body []byte) error {
@@ -585,6 +640,12 @@ func (ch *clickhouse) exec(ctx context.Context, query string, body []byte) error
 
 	resp, err := ch.client.Do(req)
 	if err != nil {
+		// Drop the URL, which holds the whole INSERT statement, from
+		// connection errors.
+		if ue := (*url.Error)(nil); errors.As(err, &ue) {
+			return fmt.Errorf("%s %s: %w", ue.Op, ch.url, ue.Err)
+		}
+
 		return err
 	}
 	defer resp.Body.Close()

@@ -777,10 +777,14 @@ Flags:
   -ws string        certstream websocket URL; the lite stream is enough (default "ws://127.0.0.1:8080/")
   -ch string        ClickHouse HTTP(S) URL (default "http://127.0.0.1:8123")
   -user string      ClickHouse user (default "default")
-  -password string  ClickHouse password
+  -password string  ClickHouse password (visible to local users in the process list; see -password-file)
+  -password-file string
+                    read the ClickHouse password from this file instead of -password
   -table string     table to insert into (default "ctlogs.certs")
   -batch int        rows per insert (default 5000)
   -flush duration   insert a partial batch after this long (default 5s)
+  -retry-for duration
+                    keep retrying a failed insert for this long before dropping the batch (default 2m0s)
   -ignore field=value
                     ignore certificates where field=value; repeat for more rules, none for no rules
                     (fields: issuer_cn, ca_owner, subject_cn, subject_o, ct_log_url, reg_domain)
@@ -808,7 +812,13 @@ The schema's materialized views fill the lookup and stats tables with the privil
 GRANT INSERT ON ctlogs.certs TO loader;
 ```
 
-It checks the connection, credentials and table at startup by inserting no rows. It reconnects to the websocket if the connection drops, retries a failed insert three times, and inserts what it has buffered when stopped with Ctrl-C or SIGTERM. Every minute it logs a status line:
+It checks the connection, credentials and table at startup by inserting no rows, and exits if that fails. Once running it recovers from errors itself:
+
+- **Websocket:** it reconnects if the connection drops, waiting 1 second and doubling up to 30 seconds between attempts. It also reconnects if the connection goes silent for 2 minutes, with neither a message nor one of the pings certstream servers send every 30 seconds, which catches a hung server or a dead network path.
+- **ClickHouse:** a failed insert is retried with a delay growing from 1 to 15 seconds, for up to `-retry-for` (2 minutes by default), so a ClickHouse restart loses nothing. Rows queue up meanwhile; if the queue fills, the loader stops reading and the server drops messages for it. A batch still failing after `-retry-for` is dropped and counted as failed.
+- **Stopping:** on Ctrl-C or SIGTERM it inserts what it has buffered, making one attempt rather than retrying, so it exits within seconds even if ClickHouse is down.
+
+Every minute it logs a status line:
 
 ```
 received 14811 (247/s), inserted 14021 (239/s), ignored 10, duplicates 332, pending 448, skipped 0, failed 0, queue 0/20000, lag 0.3s
@@ -823,6 +833,23 @@ received 14811 (247/s), inserted 14021 (239/s), ignored 10, duplicates 332, pend
 - **lag**: time from the server seeing the newest certificate in the last batch to that batch being inserted.
 
 The same figures are on a status page at `http://127.0.0.1:9180/`, which refreshes every two seconds and charts the received and inserted rates for the last 30 minutes. It also shows the websocket connection state, how long the last insert took, and the last error. `/stats.json` returns the page's data, and `/metrics` serves Prometheus metrics (`certstream_clickhouse_certificates_total{state=...}`, `_certificates_pending`, `_queue_length`, `_insert_duration_seconds`, `_insert_errors_total`, `_lag_seconds`, `_websocket_connected` and others, plus process metrics). The page has no authentication, so it listens on localhost by default; use `-listen 0.0.0.0:9180` to reach it from elsewhere, or `-listen ""` to turn it off.
+
+#### Running as a service (systemd)
+
+[`cmd/certstream-clickhouse/certstream-clickhouse.service`](cmd/certstream-clickhouse/certstream-clickhouse.service) runs the loader in the background under systemd, as on Debian 13. It restarts the loader 10 seconds after any exit other than `systemctl stop`, with no limit on how often, so it also keeps trying while ClickHouse is unreachable at boot. The password is passed as a systemd credential, so it appears neither in the unit, the process list nor the environment. The loader runs as an unprivileged throwaway user with a read-only view of the system.
+
+```
+install -m 0755 certstream-clickhouse /usr/local/bin/
+install -d -m 0700 /etc/certstream-clickhouse
+printf '%s\n' 'the-clickhouse-password' > /etc/certstream-clickhouse/clickhouse-password
+chmod 0600 /etc/certstream-clickhouse/clickhouse-password
+cp certstream-clickhouse.service /etc/systemd/system/
+# edit ExecStart in /etc/systemd/system/certstream-clickhouse.service for your setup
+systemctl daemon-reload
+systemctl enable --now certstream-clickhouse
+```
+
+Its output goes to the journal (`journalctl -u certstream-clickhouse -f`); the loader leaves out its own timestamps there, since the journal records them. Errors are logged as they happen: each failed insert attempt, each dropped batch, and each websocket disconnect and reconnect. The minute status line shows whether it is keeping up. `systemctl status certstream-clickhouse` shows whether it is running and its last log lines.
 
 Notes on the mapping:
 

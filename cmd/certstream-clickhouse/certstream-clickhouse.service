@@ -1,0 +1,83 @@
+# systemd unit for certstream-clickhouse (tested on Debian 13).
+#
+# Install:
+#   install -m 0755 certstream-clickhouse /usr/local/bin/
+#   install -d -m 0700 /etc/certstream-clickhouse
+#   printf '%s\n' 'the-clickhouse-password' > /etc/certstream-clickhouse/clickhouse-password
+#   chmod 0600 /etc/certstream-clickhouse/clickhouse-password
+#   cp certstream-clickhouse.service /etc/systemd/system/
+#   # edit ExecStart below for your addresses, user and options
+#   systemctl daemon-reload
+#   systemctl enable --now certstream-clickhouse
+#
+# Logs:   journalctl -u certstream-clickhouse -f
+# Status: systemctl status certstream-clickhouse
+
+[Unit]
+Description=Load certstream certificates into ClickHouse
+Documentation=https://github.com/pki-tools/certstream-server-go
+Wants=network-online.target
+# Start after these when they run on this host; ignored otherwise.
+After=network-online.target clickhouse-server.service certstream-server-go.service
+# Keep restarting however often it fails (for example while ClickHouse is
+# down at boot), instead of giving up after five quick failures.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# The password is read from a file passed in as a systemd credential, so it
+# is not in this file, the process list or the environment. %d is the
+# directory systemd puts credentials in.
+LoadCredential=clickhouse-password:/etc/certstream-clickhouse/clickhouse-password
+ExecStart=/usr/local/bin/certstream-clickhouse \
+    -ws ws://127.0.0.1:8080/ \
+    -ch http://127.0.0.1:8123 \
+    -user loader \
+    -password-file %d/clickhouse-password \
+    -listen 127.0.0.1:9180
+
+# Restart after any exit other than systemctl stop: a crash, or a startup
+# check that failed because ClickHouse was unreachable.
+Restart=always
+RestartSec=10
+
+# On stop the loader inserts what it has buffered, making one attempt each
+# for the batch in flight and the last one. That takes seconds, or up to the
+# 60-second HTTP timeout per attempt when ClickHouse hangs.
+TimeoutStopSec=150
+
+# Output goes to the journal, which timestamps it; the loader then leaves
+# its own timestamps out.
+SyslogIdentifier=certstream-clickhouse
+
+# Run as an unprivileged throwaway user with a read-only view of the system.
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# Allow the system calls a typical service needs. A call outside the set
+# fails with EPERM instead of killing the process. (Do not deny @resources:
+# Go raises its open-file limit with prlimit64 at startup.)
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
