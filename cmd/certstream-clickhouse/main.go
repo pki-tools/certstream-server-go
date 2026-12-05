@@ -75,10 +75,8 @@ type row struct {
 }
 
 // columns lists the columns the loader sends, in the order appendRow writes
-// them, with their types in ct_db_schema.sql. Columns not listed take their
-// defaults: crt_sh_id and issuer_ca_id are 0 (certstream has no crt.sh IDs),
-// has_real_fingerprint is true, and ingested_at, lifetime_days and cert_key
-// are filled in by ClickHouse.
+// them, with their types in ct_db_schema.sql. ClickHouse fills in the
+// columns not listed: ingested_at and lifetime_days.
 //
 // The types are sent in a header with every insert, and ClickHouse refuses
 // the insert unless each one matches the table's column type exactly. Plain

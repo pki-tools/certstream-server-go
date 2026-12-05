@@ -790,15 +790,12 @@ It sends batches over ClickHouse's HTTP interface in the RowBinaryWithNamesAndTy
 ```sql
 ALTER TABLE ctlogs.certs MODIFY COLUMN issuer_ki String;
 ```
- The schema's materialized views run with the inserting user's privileges, so that user needs:
+
+
+The schema's materialized views fill the lookup and stats tables with the privileges of the user who created them (`SQL SECURITY DEFINER`), so the loader's user needs only:
 
 ```sql
-GRANT SELECT, INSERT ON ctlogs.certs TO loader;
-GRANT INSERT ON ctlogs.cert_identities TO loader;
-GRANT INSERT ON ctlogs.cert_reg_domains TO loader;
-GRANT INSERT ON ctlogs.subject_orgs TO loader;
-GRANT INSERT ON ctlogs.cert_stats_daily TO loader;
-GRANT INSERT ON ctlogs.suffix_stats_daily TO loader;
+GRANT INSERT ON ctlogs.certs TO loader;
 ```
 
 It checks the connection, credentials and table at startup by inserting no rows. It reconnects to the websocket if the connection drops, retries a failed insert three times, and inserts what it has buffered when stopped with Ctrl-C or SIGTERM. Every minute it logs a status line:
@@ -817,7 +814,6 @@ The same figures are on a status page at `http://127.0.0.1:9180/`, which refresh
 
 Notes on the mapping:
 
-- `crt_sh_id` and `issuer_ca_id` are left at 0: they are crt.sh database IDs, which the stream does not carry.
 - `san_identities` is `all_domains`: the DNS names in the SAN extension plus the subject CN if it is not among them. IP-address and email SANs are not included.
 - `subject_extra` holds `L`, `OU`, `street`, `postalCode` and `serialNumber` when present. Email addresses and unrecognised attributes are not in the stream.
 - `key_type`/`key_size` split certstream's key type, so `RSA2048` becomes `RSA` and 2048. Keys certstream reports as `Unknown`, including Ed25519, get size 0.
