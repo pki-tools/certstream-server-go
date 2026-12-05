@@ -784,7 +784,12 @@ Flags:
   -version          print the version and exit
 ```
 
-It sends batches over ClickHouse's HTTP interface in the RowBinary format, so it needs no ClickHouse client library. The schema's materialized views run with the inserting user's privileges, so that user needs:
+It sends batches over ClickHouse's HTTP interface in the RowBinaryWithNamesAndTypes format, so it needs no ClickHouse client library. Each insert declares the column types it sends, and ClickHouse refuses it unless they match the table exactly. A `ctlogs.certs` created from an earlier version of the schema, where `issuer_ki` was `FixedString(20)`, is reported at startup as `Type of 'issuer_ki' must be FixedString(20), not String`; `CREATE TABLE IF NOT EXISTS` does not change a table that already exists. Convert the column in place, which keeps the existing values:
+
+```sql
+ALTER TABLE ctlogs.certs MODIFY COLUMN issuer_ki String;
+```
+ The schema's materialized views run with the inserting user's privileges, so that user needs:
 
 ```sql
 GRANT SELECT, INSERT ON ctlogs.certs TO loader;

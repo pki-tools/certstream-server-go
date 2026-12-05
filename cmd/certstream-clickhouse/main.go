@@ -1,9 +1,8 @@
 // certstream-clickhouse reads certificates from a certstream websocket and
 // inserts them into the ctlogs.certs ClickHouse table (see ct_db_schema.sql).
 //
-// It talks to ClickHouse over its HTTP interface in the RowBinary format, so
-// it needs no client library and the ClickHouse user needs only INSERT on the
-// table. Rows are buffered and sent in batches, either when a batch is full
+// It talks to ClickHouse over its HTTP interface in the
+// RowBinaryWithNamesAndTypes format, so it needs no client library. Rows are buffered and sent in batches, either when a batch is full
 // or when the flush interval passes, whichever comes first.
 //
 // Example:
@@ -45,7 +44,7 @@ var version = "dev"
 // insert, so such rows are dropped here instead.
 var maxNotAfter = time.Date(2061, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
 
-// row holds one certificate's values for the columns in insertColumns.
+// row holds one certificate's values for the columns in columns.
 type row struct {
 	Fingerprint   []byte // 32 raw bytes
 	SerialNumber  string
@@ -74,14 +73,72 @@ type row struct {
 	IsCA          bool
 }
 
-// insertColumns lists the columns the loader sends, in the order appendRow
-// writes them. Columns not listed take their defaults: crt_sh_id and
-// issuer_ca_id are 0 (certstream has no crt.sh IDs), has_real_fingerprint is
-// true, and ingested_at, lifetime_days and cert_key are filled in by ClickHouse.
-const insertColumns = `fingerprint_sha256, serial_number, ct_log_url, ct_log_index, ` +
-	`issuer_ki, issuer_cn, ca_owner, not_before, not_after, nb_date, na_date, ` +
-	`subject_c, subject_cn, subject_o, subject_st, subject_extra, key_type, key_size, sig_alg, ` +
-	`san_identities, reg_domains, san_count, single_sans, wildcard_sans, validation_type, cert_type, is_ca`
+// columns lists the columns the loader sends, in the order appendRow writes
+// them, with their types in ct_db_schema.sql. Columns not listed take their
+// defaults: crt_sh_id and issuer_ca_id are 0 (certstream has no crt.sh IDs),
+// has_real_fingerprint is true, and ingested_at, lifetime_days and cert_key
+// are filled in by ClickHouse.
+//
+// The types are sent in a header with every insert, and ClickHouse refuses
+// the insert unless each one matches the table's column type exactly. Plain
+// RowBinary has no header: a table with a different type, such as one made
+// from an older schema with issuer_ki FixedString(20), would have the data
+// read with the wrong layout, giving "Cannot read all data" or "Too large
+// string size" instead of an error that names the column.
+var columns = []struct{ name, typ string }{
+	{"fingerprint_sha256", "FixedString(32)"},
+	{"serial_number", "String"},
+	{"ct_log_url", "LowCardinality(String)"},
+	{"ct_log_index", "UInt64"},
+	{"issuer_ki", "String"},
+	{"issuer_cn", "LowCardinality(String)"},
+	{"ca_owner", "LowCardinality(String)"},
+	{"not_before", "DateTime('UTC')"},
+	{"not_after", "DateTime('UTC')"},
+	{"nb_date", "Date"},
+	{"na_date", "Date"},
+	{"subject_c", "LowCardinality(String)"},
+	{"subject_cn", "String"},
+	{"subject_o", "String"},
+	{"subject_st", "LowCardinality(String)"},
+	{"subject_extra", "Map(String, String)"},
+	{"key_type", "LowCardinality(String)"},
+	{"key_size", "UInt16"},
+	{"sig_alg", "LowCardinality(String)"},
+	{"san_identities", "Array(String)"},
+	{"reg_domains", "Array(String)"},
+	{"san_count", "UInt16"},
+	{"single_sans", "UInt16"},
+	{"wildcard_sans", "UInt16"},
+	{"validation_type", "Enum8('unknown' = 0, 'dv' = 1, 'ov' = 2, 'ev' = 3, 'iv' = 4)"},
+	{"cert_type", "LowCardinality(String)"},
+	{"is_ca", "Bool"},
+}
+
+// insertQuery returns the INSERT statement for table.
+func insertQuery(table string) string {
+	names := make([]string, len(columns))
+	for i, c := range columns {
+		names[i] = c.name
+	}
+
+	return "INSERT INTO " + table + " (" + strings.Join(names, ", ") + ") FORMAT RowBinaryWithNamesAndTypes"
+}
+
+// header returns the RowBinaryWithNamesAndTypes header: the number of
+// columns, then their names, then their types.
+func header() []byte {
+	b := binary.AppendUvarint(nil, uint64(len(columns)))
+	for _, c := range columns {
+		b = appendString(b, c.name)
+	}
+
+	for _, c := range columns {
+		b = appendString(b, c.typ)
+	}
+
+	return b
+}
 
 // validationTypes are the values of the validation_type Enum8 column.
 var validationTypes = map[string]int8{"dv": 1, "ov": 2, "ev": 3, "iv": 4} // anything else is 'unknown' = 0
@@ -173,13 +230,13 @@ func main() {
 		url:      strings.TrimRight(*chURL, "/") + "/",
 		user:     *user,
 		password: *password,
-		query:    "INSERT INTO " + *table + " (" + insertColumns + ") FORMAT RowBinary",
+		query:    insertQuery(*table),
 		client:   &http.Client{Timeout: 60 * time.Second},
 	}
 
-	// Fail fast on a wrong address, credentials, table name or column list
+	// Fail fast on a wrong address, credentials, table name or column type
 	// by inserting no rows.
-	if err := ch.exec(context.Background(), ch.query, nil); err != nil {
+	if err := ch.exec(context.Background(), ch.query, header()); err != nil {
 		log.Fatalf("ClickHouse check failed: %v", err)
 	}
 
@@ -383,7 +440,8 @@ func splitKeyType(s string) (string, int) {
 
 // insertLoop batches rows and inserts them until rows is closed.
 func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.Duration) {
-	var buf []byte
+	hdr := header()
+	buf := append([]byte(nil), hdr...)
 	n := 0
 
 	ticker := time.NewTicker(flushEvery)
@@ -401,7 +459,7 @@ func insertLoop(ch *clickhouse, rows <-chan row, batchSize int, flushEvery time.
 			stats.inserted.Add(int64(n))
 		}
 
-		buf = buf[:0]
+		buf = buf[:len(hdr)]
 		n = 0
 	}
 
