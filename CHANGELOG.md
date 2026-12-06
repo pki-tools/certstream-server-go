@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Accept websocket connections from all origins
 - Option to disable the default logs provided by Google - see sample config "disable_default_logs"
 - `certstream-clickhouse`, a standalone loader that inserts the stream into the ClickHouse schema in `ct_db_schema.sql`, built and published with each release
+- `certstream-backfill`, which imports certificate data exported from BigQuery as Parquet (from Google Cloud Storage or local files) into the same ClickHouse table, built and published with each release
 ### Changed
 ### Removed
 - Non-functional Dodo log from sample config (#78)

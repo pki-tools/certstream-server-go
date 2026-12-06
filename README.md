@@ -768,7 +768,7 @@ Flags:
   --version                  Print version and exit
 ```
 
-And `certstream-clickhouse`, a loader that reads the stream and inserts each certificate into the `ctlogs.certs` table defined in [`ct_db_schema.sql`](ct_db_schema.sql):
+And `certstream-clickhouse`, a loader that reads the stream and inserts each certificate into the `ctlogs.certs` table defined in [`ct_db_schema.sql`](ct_db_schema.sql), and `certstream-backfill`, which imports older data into the same table (see [certstream-backfill](#certstream-backfill)):
 
 ```
 certstream-clickhouse [flags]
@@ -859,6 +859,86 @@ Notes on the mapping:
 - `serial_number` is stored as raw bytes; show it with `lower(hex(serial_number))` and search with `serial_number = unhex('...')`. `issuer_ki` is raw bytes too.
 - Entries with dates a ClickHouse `DateTime` cannot hold (before 1970 or after February 2106) are skipped, as are negative serial numbers, which are invalid and which certstream cannot represent in hex.
 - The password given with `-password` is visible to other local users in the process list.
+
+### certstream-backfill
+
+`certstream-backfill` imports certificate data exported from BigQuery as Parquet, from Google Cloud Storage or local disk, into the same `ctlogs.certs` table. It is meant for a backfill that is incomplete (no fingerprints, key IDs or key types) and will later be deleted and replaced. The materialized views fill the lookup and stats tables from it as they do for the loader.
+
+Export the BigQuery table to Parquet first, for example:
+
+```sql
+EXPORT DATA OPTIONS (
+  uri = 'gs://my-bucket/certs-export/part-*.parquet',
+  format = 'PARQUET',
+  compression = 'SNAPPY',
+  overwrite = true
+) AS
+SELECT * FROM `my-project.my_dataset.certs`;
+```
+
+Check how a file will be read before importing:
+
+```
+certstream-backfill -dry-run 5 gs://my-bucket/certs-export/part-000000000000.parquet
+```
+
+This lists every column with its Parquet type and how it is used, then prints the first five rows as they would be inserted. Nothing is sent to ClickHouse. Then import everything:
+
+```
+certstream-backfill -ch http://127.0.0.1:8123 -user backfill -password-file /etc/certstream-clickhouse/backfill-password \
+    -parallel 4 -done-file backfill.done gs://my-bucket/certs-export/
+```
+
+```
+certstream-backfill [flags] SOURCE...
+
+SOURCE is a gs://bucket/prefix/ (every .parquet object under it), a gs:// pattern
+such as gs://bucket/dir/part-*.parquet, a single object, or a local file,
+directory or pattern.
+
+Flags:
+  -backfill-url string   the ct_log_url value that marks backfill rows, for -skip-existing (default "crt.sh")
+  -batch int             rows per insert (default 100000)
+  -ch string             ClickHouse HTTP(S) URL (default "http://127.0.0.1:8123")
+  -done-file string      record finished files here, and skip files already recorded in it
+  -dry-run int           print this many converted rows from the first file, with its column mapping, and exit
+  -parallel int          files to import at the same time (default 2)
+  -password string       ClickHouse password (visible to local users in the process list; see -password-file)
+  -password-file string  read the ClickHouse password from this file instead of -password
+  -retry-for duration    keep retrying a failed insert for this long before giving up on the file (default 5m0s)
+  -skip-existing         skip certificates the table already holds from a source other than -backfill-url (default true)
+  -table string          table to insert into (default "ctlogs.certs")
+  -tmp-dir string        directory for files downloaded from Google Cloud Storage (default "/tmp")
+  -user string           ClickHouse user (default "default")
+  -version               print the version and exit
+```
+
+**Google credentials.** Objects are read with Google's Application Default Credentials: a service account key file named by `GOOGLE_APPLICATION_CREDENTIALS`, the account from `gcloud auth application-default login`, or the VM's own service account on Google Cloud. Only read access to the bucket is needed (for example the Storage Object Viewer role). Each file is downloaded to `-tmp-dir`, imported and deleted, so allow room for `-parallel` files there.
+
+**ClickHouse user.** The backfill needs `SELECT` as well as `INSERT`, for the check below:
+
+```sql
+GRANT SELECT, INSERT ON ctlogs.certs TO backfill;
+```
+
+**Certificates already loaded are skipped.** ClickHouse keeps whichever copy of a certificate was inserted last. If a backfill row were inserted after the loader had stored the same certificate, the incomplete row would replace the complete one, and deleting the backfill later would lose the certificate. So before each insert the tool looks up the rows' keys and drops those the table already holds with a `ct_log_url` other than `-backfill-url` (`crt.sh`). Only rows issued on or after the earliest such certificate are looked up, so this costs little when the backfill is mostly older data. Certificates the loader stores after the backfill replace the backfill rows by themselves.
+
+**Interrupting and resuming.** With `-done-file`, each file is recorded once all its rows are inserted, and later runs skip recorded files. A file that fails (after `-retry-for` of retries) or is interrupted with Ctrl-C is not recorded, and the next run imports it again; rows inserted twice collapse to one. The tool exits with status 1 if any file failed or it was interrupted. It logs each file as it finishes, and progress every 30 seconds.
+
+**Speed.** On a 4-core test machine with ClickHouse on the same host, `-parallel 4` imported about 150,000 rows a second into `ctlogs.certs` with its views, roughly 4–5 hours for 2.5 billion rows. Converting alone runs at about 130,000 rows a second per file.
+
+Notes on the conversion:
+
+- **Columns** are matched by name, ignoring case, including `issuser_ki` as spelled in the BigQuery table. `not_before`, `not_after` and `serial_number` are required; any other column may be missing, and unknown columns (and `single_sans`, which ClickHouse computes) are ignored. Array columns are read whether they are written as Parquet lists or as plain repeated fields.
+- **Dates:** `DATETIME` is taken as UTC, whether the file holds it as a timestamp (milli-, micro- or nanoseconds, or the old INT96 form) or as text such as `2026-03-03T00:00:00`.
+- **Serial numbers** are hex, with any colons, spaces or `0x` ignored. They are stored like the loader stores them: as bytes, without the leading `00` crt.sh shows when the top bit is set. A backfill row and a loader row for the same certificate therefore share a key.
+- **Zeros mean unknown.** `fingerprint_sha256` 0 is stored as 32 zero bytes, `issuer_ki` 0 as empty, `key_type` and `sig_alg` 0 as empty strings, `key_size` 0 as 0. A non-zero `key_type` or `sig_alg` code is stored as its number.
+- **`ct_log_url` and `ct_log_index`** are kept as they are (`crt.sh` and the crt.sh ID), so a certificate can be looked up on crt.sh.
+- **`subject_extra`** is parsed as a JSON object holding the whole subject. CN, C, ST and O are left out, since they have their own columns; they fill a column the export left empty. The other attributes are renamed to the keys the loader uses where recognised, as short names, long names or OIDs: `L`, `OU`, `street`, `postalCode`, `serialNumber`, `emailAddress`. Unrecognised attributes keep their names, and a list of values is joined with `,`. A value that is not a JSON object is kept whole under `raw`, and their number is reported at the end.
+- **`validation_type`** `dv`, `ov`, `ev` or `iv`, in any case, is stored as such; anything else as `unknown`. `is_ca` is true for any non-zero value.
+- **Rows that cannot be stored are skipped and counted:** a missing or unreadable date or serial number, or a date outside 1970–2106. The first five in each file are logged with the reason.
+
+To remove the backfill later, see section 7e of `ct_db_schema.sql`. Importing more complete data for the same certificates afterwards replaces the backfill rows by itself, because it is inserted later.
 
 ---
 

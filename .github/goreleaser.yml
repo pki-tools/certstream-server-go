@@ -86,6 +86,33 @@ builds:
         goarch: arm64
       - goos: windows
         goarch: 386
+  # Standalone Parquet backfill tool for the ClickHouse schema.
+  - id: certstream-backfill
+    main: ./cmd/certstream-backfill
+    binary: certstream-backfill
+    ldflags: -s -w -X main.version={{.Version}}
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - 386
+      - amd64
+      - arm
+      - arm64
+    ignore:
+      - goos: darwin
+        goarch: 386
+      - goos: darwin
+        goarch: arm
+      - goos: windows
+        goarch: arm
+      - goos: windows
+        goarch: arm64
+      - goos: windows
+        goarch: 386
 checksum:
   name_template: '{{.ProjectName}}_{{.Version}}_checksums.txt'
 changelog:
@@ -168,6 +195,16 @@ archives:
     format: binary
     name_template: >-
       {{- "certstream-clickhouse_" }}
+      {{- .Version}}_
+      {{- if eq .Os "darwin" }}macOS{{- else }}{{ .Os }}{{ end }}_
+      {{- if eq .Arch "386" }}i386{{- else }}{{ .Arch }}{{ end }}
+
+  - id: backfill
+    builds:
+      - certstream-backfill
+    format: binary
+    name_template: >-
+      {{- "certstream-backfill_" }}
       {{- .Version}}_
       {{- if eq .Os "darwin" }}macOS{{- else }}{{ .Os }}{{ end }}_
       {{- if eq .Arch "386" }}i386{{- else }}{{ .Arch }}{{ end }}

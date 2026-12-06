@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/d-Rickyy-b/certstream-server-go/internal/chcerts"
 	"github.com/d-Rickyy-b/certstream-server-go/internal/models"
 )
 
@@ -83,7 +84,7 @@ func TestToRow(t *testing.T) {
 // Entries the table cannot hold are skipped.
 func TestToRowRejects(t *testing.T) {
 	cases := map[string]func(d *models.Data){
-		"not_after after 2106":   func(d *models.Data) { d.LeafCert.NotAfter = maxDateTime + 1 },
+		"not_after after 2106":   func(d *models.Data) { d.LeafCert.NotAfter = chcerts.MaxDateTime + 1 },
 		"not_before before 1970": func(d *models.Data) { d.LeafCert.NotBefore = -1 },
 		"no fingerprint":         func(d *models.Data) { d.LeafCert.SHA256 = "" },
 		"short fingerprint":      func(d *models.Data) { d.LeafCert.SHA256 = "AB:CD" },
@@ -103,7 +104,7 @@ func TestToRowRejects(t *testing.T) {
 
 func TestDedup(t *testing.T) {
 	d := newDedup(4) // two generations of two
-	r := func(serial byte) *row { return &row{SerialNumber: []byte{serial}} }
+	r := func(serial byte) *row { return &row{Row: chcerts.Row{SerialNumber: []byte{serial}}} }
 
 	if d.seen(r(1)) || d.seen(r(2)) {
 		t.Fatal("new serial numbers reported as seen")
@@ -145,8 +146,8 @@ func TestIgnoreRules(t *testing.T) {
 		t.Fatalf("default rules = %q", got)
 	}
 
-	merge := &row{IssuerCN: "Merge Delay Intermediate 1"}
-	other := &row{IssuerCN: "R11", RegDomains: []string{"example.com"}}
+	merge := &row{Row: chcerts.Row{IssuerCN: "Merge Delay Intermediate 1"}}
+	other := &row{Row: chcerts.Row{IssuerCN: "R11", RegDomains: []string{"example.com"}}}
 
 	if !ir.match(merge) || ir.match(other) {
 		t.Fatal("default rule matched wrongly")
@@ -173,7 +174,7 @@ func TestIgnoreRules(t *testing.T) {
 		t.Error("reg_domain rule did not match, ignoring case")
 	}
 
-	if !ir.match(&row{CAOwner: "Test CA"}) || ir.match(&row{CAOwner: "test ca"}) {
+	if !ir.match(&row{Row: chcerts.Row{CAOwner: "Test CA"}}) || ir.match(&row{Row: chcerts.Row{CAOwner: "test ca"}}) {
 		t.Error("ca_owner must match exactly")
 	}
 

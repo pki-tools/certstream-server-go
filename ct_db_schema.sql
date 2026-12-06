@@ -508,3 +508,25 @@ GROUP BY nb_date, ca_owner, issuer_cn, validation_type;
 --   DELETE FROM ctlogs.cert_fqdns WHERE na_date < today() - INTERVAL 200 DAY;
 --   DELETE FROM ctlogs.cert_reg_domains WHERE na_date < today() - INTERVAL 200 DAY;
 --   DELETE FROM ctlogs.cert_orgs WHERE na_date < today() - INTERVAL 200 DAY;
+--
+-- 7e. Removing backfilled certificates. certstream-backfill marks its rows
+-- with ct_log_url = 'crt.sh' (its -backfill-url). Remove their lookup rows
+-- first, while certs still identifies them, then the rows themselves. FINAL
+-- makes sure only certificates whose surviving row is the backfill's are
+-- taken: where the loader has stored the same certificate since, its row
+-- wins and its lookup rows stay. Lightweight deletes hide the rows at once
+-- and free the space as parts merge; on a large table run each statement
+-- per partition by adding AND toYYYYMM(not_after) = 202701 to the
+-- subqueries and the last statement.
+--
+--   DELETE FROM ctlogs.cert_fqdns WHERE (not_before, serial_number) IN
+--       (SELECT not_before, serial_number FROM ctlogs.certs FINAL WHERE ct_log_url = 'crt.sh');
+--   DELETE FROM ctlogs.cert_reg_domains WHERE (not_before, serial_number) IN
+--       (SELECT not_before, serial_number FROM ctlogs.certs FINAL WHERE ct_log_url = 'crt.sh');
+--   DELETE FROM ctlogs.cert_orgs WHERE (not_before, serial_number) IN
+--       (SELECT not_before, serial_number FROM ctlogs.certs FINAL WHERE ct_log_url = 'crt.sh');
+--   DELETE FROM ctlogs.certs WHERE ct_log_url = 'crt.sh';
+--
+-- cert_stats_daily keeps counting backfilled certificates: its counts are
+-- of distinct serial numbers, so a certificate imported again later is not
+-- counted twice.
