@@ -925,7 +925,7 @@ GRANT SELECT, INSERT ON ctlogs.certs TO backfill;
 
 **Interrupting and resuming.** With `-done-file`, each file is recorded once all its rows are inserted, and later runs skip recorded files. A file that fails (after `-retry-for` of retries) or is interrupted with Ctrl-C is not recorded, and the next run imports it again; rows inserted twice collapse to one. The tool exits with status 1 if any file failed or it was interrupted. It logs each file as it finishes, and progress every 30 seconds.
 
-**Speed.** On a 4-core test machine with ClickHouse on the same host, `-parallel 4` imported about 150,000 rows a second into `ctlogs.certs` with its views, roughly 4–5 hours for 2.5 billion rows. Converting alone runs at about 130,000 rows a second per file.
+**Speed.** The import is CPU-bound. On a 4-core test machine with ClickHouse on the same host, `-parallel 4` imported 10 million rows in 90 seconds (about 115,000 a second sustained) into `ctlogs.certs` with its views, with all four cores busy. Each million rows took about 36 CPU-seconds: 14 in certstream-backfill and 22 in ClickHouse. The Parquet files were about 100 bytes per row, so keeping up needs roughly 12 MB/s from Cloud Storage.
 
 Notes on the conversion:
 

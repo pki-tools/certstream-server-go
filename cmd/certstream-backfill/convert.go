@@ -102,9 +102,21 @@ type fileReader struct {
 }
 
 func newFileReader(r io.ReaderAt, size int64) (*fileReader, error) {
-	f, err := parquet.OpenFile(r, size)
+	// Rows are read in order, so the page indexes and bloom filters, which
+	// serve lookups, are not needed. Skipping them also avoids a problem in
+	// parquet-go: it finds a row group's page index through the row group's
+	// Ordinal field, which is optional and which some writers (ClickHouse,
+	// for one) leave at 0, so every row group after the first was read at
+	// the first one's page offsets and failed with "Seek: invalid offset".
+	f, err := parquet.OpenFile(r, size, parquet.SkipPageIndex(true), parquet.SkipBloomFilters(true))
 	if err != nil {
 		return nil, err
+	}
+
+	// For the same reason, set Ordinal where the writer left it out; the
+	// library looks other per-row-group data up by it too.
+	for i := range f.Metadata().RowGroups {
+		f.Metadata().RowGroups[i].Ordinal = int16(i)
 	}
 
 	fr := &fileReader{file: f, buf: make([]parquet.Row, 512)}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -258,5 +259,57 @@ func TestSubjectAttrTable(t *testing.T) {
 		if got := lookupSubjectAttr(strings.ReplaceAll(a.oid, ".", "-")); got == nil || got.oid != a.oid {
 			t.Errorf("OID %s not found in dashed form", a.oid)
 		}
+	}
+}
+
+// testdata/clickhouse-row-groups.parquet was written by ClickHouse with
+// three row groups of 1,000 rows and page indexes, and no row group
+// Ordinal. parquet-go v0.25.1 used to fail at row 1,001 with "Seek:
+// invalid offset" on such files.
+func TestReadAllRowGroups(t *testing.T) {
+	f, err := os.Open("testdata/clickhouse-row-groups.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fr, err := newFileReader(f, st.Size())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n := len(fr.file.RowGroups()); n != 3 {
+		t.Fatalf("fixture has %d row groups, want 3", n)
+	}
+
+	var (
+		r chcerts.Row
+		n int
+	)
+
+	for {
+		err := fr.next(&r)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+
+		if err != nil {
+			t.Fatalf("row %d: %v", n+1, err)
+		}
+
+		n++
+
+		if r.CTLogIndex != uint64(n-1) {
+			t.Fatalf("row %d has ct_log_index %d", n, r.CTLogIndex)
+		}
+	}
+
+	if n != 3000 {
+		t.Fatalf("read %d rows, want 3000", n)
 	}
 }

@@ -224,11 +224,11 @@ func (c *Client) Insert(ctx context.Context, query string, body []byte) error {
 	start := time.Now()
 	wait := time.Second
 
-	for {
+	for attempt := 1; ; attempt++ {
 		_, err := c.Query(context.Background(), query, body)
 		if err == nil {
-			if time.Since(start) > wait {
-				log.Printf("insert succeeded after retrying for %s", time.Since(start).Round(time.Second))
+			if attempt > 1 {
+				log.Printf("insert succeeded after %d attempts over %s", attempt, time.Since(start).Round(time.Second))
 			}
 
 			return nil
