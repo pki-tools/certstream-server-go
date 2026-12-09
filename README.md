@@ -621,6 +621,19 @@ To pre-seed the index file at current live positions without starting the stream
 
 This fetches the current STH from every log, writes `ct_index.json`, and exits. Useful before enabling a new deployment that should only stream future certificates.
 
+### Watching only chosen logs from chosen positions
+
+To watch a few logs instead of Google's whole list, set `disable_default_logs: true` and list the logs under `additional_logs`. To start each at a chosen entry, give its index in `ct_index_file`, keyed by the log URL without `https://` or the trailing slash:
+
+```json
+{
+ "ct.googleapis.com/logs/us1/argon2027h1": 1003900000,
+ "ct.googleapis.com/logs/eu1/xenon2027h1": 844900000
+}
+```
+
+A listed log with no entry starts at its current size if `start_at_head` is true, and at index 0 (its whole history) if not. [`config.custom-logs.example.yaml`](config.custom-logs.example.yaml) is a complete example. `--create-index-file` writes the file with each configured log's current size, which you can then edit to start further back. The server overwrites the file with its progress every 30 seconds, so stop it before editing. Only RFC 6962 logs can be listed this way: static CT (tiled) logs need the public key from Google's log list.
+
 ---
 
 ## Tiled log support

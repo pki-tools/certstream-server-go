@@ -1,0 +1,76 @@
+# Example: watch only a few chosen CT logs, starting each at a chosen index,
+# instead of every log in Google's log list.
+#
+# Use it as your config.yaml, or copy the "general:" settings below into an
+# existing config. Every setting not shown here keeps its default; see
+# config.sample.yaml for the full list.
+#
+# How the starting point of each log is chosen (with recovery enabled):
+#   1. the log's entry in ct_index_file, if there is one;
+#   2. otherwise, with start_at_head: true, the log's current size, so only
+#      entries added from now on are read;
+#   3. otherwise index 0: the log's entire history, which for a production
+#      log is hundreds of millions of entries or more.
+#
+# ct_index_file maps each log's URL, without "https://" and without the
+# trailing slash, to the index of the next entry to read:
+#
+#   {
+#    "ct.googleapis.com/logs/us1/argon2027h1": 1003900000,
+#    "ct.googleapis.com/logs/eu1/xenon2027h1": 844900000
+#   }
+#
+# The server rewrites this file every 30 seconds, and on shutdown, with how
+# far it has got, so it also lets a restart carry on where it stopped. To
+# change a starting point later, stop the server, edit the file, and start
+# it again.
+#
+# To create the file with every configured log's current size (its head),
+# which you can then edit to start further back:
+#
+#   certstream-server-go -config config.yaml -create-index-file
+#
+# A log's current size is also shown by its get-sth endpoint, e.g.
+#   curl -s https://ct.googleapis.com/logs/us1/argon2027h1/ct/v1/get-sth
+#
+# Only RFC 6962 logs can be listed here. Static CT (tiled) logs need the
+# log's public key, which the server takes from Google's log list, so they
+# are only watched when disable_default_logs is false.
+
+webserver:
+  listen_addr: "0.0.0.0"
+  listen_port: 8080
+  full_url: "/full-stream"
+  lite_url: "/"
+  domains_only_url: "/domains-only"
+
+prometheus:
+  enabled: true
+  listen_addr: "0.0.0.0"
+  listen_port: 8080
+  metrics_url: "/metrics"
+  whitelist:
+    - "127.0.0.1/8"
+
+general:
+  # Do not fetch Google's log list; watch only the logs below. At least one
+  # log must be listed.
+  disable_default_logs: true
+
+  # The logs to watch. url is the log's base URL, as in Google's log list;
+  # operator and description are shown on /log-status and in metrics.
+  additional_logs:
+    - url: https://ct.googleapis.com/logs/us1/argon2027h1/
+      operator: "Google"
+      description: "Google 'Argon2027h1' log"
+    - url: https://ct.googleapis.com/logs/eu1/xenon2027h1/
+      operator: "Google"
+      description: "Google 'Xenon2027h1' log"
+
+  recovery:
+    # Read starting points from, and save progress to, ct_index_file.
+    enabled: true
+    # Logs with no entry in ct_index_file start at their current size rather
+    # than at index 0.
+    start_at_head: true
+    ct_index_file: "./ct_index.json"
