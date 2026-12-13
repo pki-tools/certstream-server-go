@@ -33,9 +33,14 @@
 # A log's current size is also shown by its get-sth endpoint, e.g.
 #   curl -s https://ct.googleapis.com/logs/us1/argon2027h1/ct/v1/get-sth
 #
-# Only RFC 6962 logs can be listed here. Static CT (tiled) logs need the
-# log's public key, which the server takes from Google's log list, so they
-# are only watched when disable_default_logs is false.
+# Both kinds of log can be listed. Copy the values from the log's entry in
+# Google's log list (https://www.gstatic.com/ct/log_list/v3/log_list.json):
+#   - an RFC 6962 log (under "logs"): its "url";
+#   - a static CT (tiled) log (under "tiled_logs"): its "monitoring_url" and
+#     "key". Its "submission_url" may be given as url but is not used. The
+#     key verifies the log's signed checkpoints, so it must be the log's own.
+# For a tiled log, the ct_index_file key is the monitoring URL in the same
+# form (no "https://", no trailing slash).
 
 webserver:
   listen_addr: "0.0.0.0"
@@ -66,6 +71,15 @@ general:
     - url: https://ct.googleapis.com/logs/eu1/xenon2027h1/
       operator: "Google"
       description: "Google 'Xenon2027h1' log"
+
+    # A static CT (tiled) log: monitoring_url and key from its "tiled_logs"
+    # entry in the log list. Placeholders below; replace them with the
+    # log's real values and uncomment.
+    # - operator: "Example Operator"
+    #   description: "Example 'Log2027h1' static CT log"
+    #   url: https://log2027h1.example.com/              # submission_url (optional, unused)
+    #   monitoring_url: https://mon.log2027h1.example.com/
+    #   key: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...    # base64, exactly as in the log list
 
   recovery:
     # Read starting points from, and save progress to, ct_index_file.

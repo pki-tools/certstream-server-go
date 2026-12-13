@@ -20,6 +20,7 @@ import (
 	"github.com/d-Rickyy-b/certstream-server-go/internal/models"
 	"github.com/d-Rickyy-b/certstream-server-go/internal/web"
 
+	"filippo.io/sunlight"
 	ct "github.com/google/certificate-transparency-go"
 	"github.com/google/certificate-transparency-go/client"
 	"github.com/google/certificate-transparency-go/jsonclient"
@@ -36,8 +37,19 @@ var (
 )
 
 // getDefaultUserAgent returns the default user agent string.
+//
+// The "+https://" form is required, not just conventional: the static CT
+// client (filippo.io/sunlight) refuses a User-Agent without an email address
+// or "+https://" URL, so with the previous "(github.com/...)" default no
+// tiled log could be read unless a certstream-ua file supplied one.
 func getDefaultUserAgent() string {
-	return fmt.Sprintf("Certstream Server v%s (github.com/pki-tools/certstream-server-go)", config.Version)
+	return fmt.Sprintf("Certstream Server v%s (+https://github.com/pki-tools/certstream-server-go)", config.Version)
+}
+
+// userAgentContactOK reports whether ua has the contact details the static
+// CT client requires: an email address or a "+https://" URL.
+func userAgentContactOK(ua string) bool {
+	return strings.Contains(ua, "@") || strings.Contains(ua, "+https://")
 }
 
 // loadCustomUserAgent checks for a 'certstream-ua' file in the executable's directory
@@ -77,6 +89,11 @@ func loadCustomUserAgent() bool {
 	// Update the global userAgent variable
 	userAgent = customUA
 	log.Printf("Loaded custom user agent from certstream-ua: %s\n", customUA)
+
+	if !userAgentContactOK(customUA) {
+		log.Printf("WARNING: the user agent in certstream-ua has no email address or \"+https://\" URL, so tiled (static CT) logs cannot be read; add one, e.g. \"%s (+https://example.com/contact)\"\n", customUA)
+	}
+
 	return true
 }
 
@@ -430,6 +447,20 @@ func (w *Watcher) CreateIndexFile(filePath string) error {
 
 			metrics.SetCTIndex(normalizeCtlogURL(transparencyLog.URL), sth.TreeSize)
 		}
+
+		for _, tiledLog := range operator.TiledLogs {
+			normURL := normalizeCtlogURL(tiledLog.MonitoringURL)
+			metrics.Init(operator.Name, normURL)
+			log.Println("Fetching checkpoint for", normURL)
+
+			size, err := tiledTreeSize(w.context, tiledLog)
+			if err != nil {
+				log.Printf("Could not get checkpoint for '%s': %s\n", tiledLog.MonitoringURL, err)
+				continue
+			}
+
+			metrics.SetCTIndex(normURL, size)
+		}
 	}
 	w.cancelFunc()
 
@@ -437,6 +468,32 @@ func (w *Watcher) CreateIndexFile(filePath string) error {
 	log.Println("Index file saved to", filePath)
 
 	return nil
+}
+
+// tiledTreeSize returns the size of a static CT log from its latest
+// checkpoint, verified with the log's key.
+func tiledTreeSize(ctx context.Context, tiledLog *loglist3.TiledLog) (uint64, error) {
+	key, err := x509.ParsePKIXPublicKey(tiledLog.Key)
+	if err != nil {
+		return 0, fmt.Errorf("parsing key: %w", err)
+	}
+
+	client, err := sunlight.NewClient(&sunlight.ClientConfig{
+		MonitoringPrefix: tiledLog.MonitoringURL,
+		PublicKey:        key,
+		HTTPClient:       &http.Client{Timeout: 10 * time.Second},
+		UserAgent:        userAgent,
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	checkpoint, _, err := client.Checkpoint(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	return uint64(checkpoint.N), nil
 }
 
 // A worker processes a single CT log.
@@ -806,29 +863,43 @@ func getAllLogs() (loglist3.LogList, error) {
 	}
 
 	for _, additionalLog := range config.AppConfig.General.AdditionalLogs {
-		customLog := loglist3.Log{
-			URL:         additionalLog.URL,
-			Description: additionalLog.Description,
-		}
+		var operator *loglist3.Operator
 
-		operatorFound := false
-		for _, operator := range allLogs.Operators {
-			if operator.Name == additionalLog.Operator {
-				// TODO Check if the log is already in the list
-				operator.Logs = append(operator.Logs, &customLog)
-				operatorFound = true
-
+		for _, op := range allLogs.Operators {
+			if op.Name == additionalLog.Operator {
+				operator = op
 				break
 			}
 		}
 
-		if !operatorFound {
-			newOperator := loglist3.Operator{
-				Name: additionalLog.Operator,
-				Logs: []*loglist3.Log{&customLog},
-			}
-			allLogs.Operators = append(allLogs.Operators, &newOperator)
+		if operator == nil {
+			operator = &loglist3.Operator{Name: additionalLog.Operator}
+			allLogs.Operators = append(allLogs.Operators, operator)
 		}
+
+		// A log also in Google's list is watched once: the watcher skips
+		// a URL it already has.
+		if additionalLog.IsTiled() {
+			key, err := additionalLog.PublicKey() // checked when the config was read
+			if err != nil {
+				log.Printf("Skipping additional tiled log %q: %v\n", additionalLog.MonitoringURL, err)
+				continue
+			}
+
+			operator.TiledLogs = append(operator.TiledLogs, &loglist3.TiledLog{
+				Description:   additionalLog.Description,
+				Key:           key,
+				SubmissionURL: additionalLog.URL,
+				MonitoringURL: additionalLog.MonitoringURL,
+			})
+
+			continue
+		}
+
+		operator.Logs = append(operator.Logs, &loglist3.Log{
+			URL:         additionalLog.URL,
+			Description: additionalLog.Description,
+		})
 	}
 
 	return allLogs, nil

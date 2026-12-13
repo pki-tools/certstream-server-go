@@ -632,7 +632,22 @@ To watch a few logs instead of Google's whole list, set `disable_default_logs: t
 }
 ```
 
-A listed log with no entry starts at its current size if `start_at_head` is true, and at index 0 (its whole history) if not. [`config.custom-logs.example.yaml`](config.custom-logs.example.yaml) is a complete example. `--create-index-file` writes the file with each configured log's current size, which you can then edit to start further back. The server overwrites the file with its progress every 30 seconds, so stop it before editing. Only RFC 6962 logs can be listed this way: static CT (tiled) logs need the public key from Google's log list.
+A listed log with no entry starts at its current size if `start_at_head` is true, and at index 0 (its whole history) if not. [`config.custom-logs.example.yaml`](config.custom-logs.example.yaml) is a complete example. `--create-index-file` writes the file with each configured log's current size, which you can then edit to start further back. The server overwrites the file with its progress every 30 seconds, so stop it before editing.
+
+`additional_logs` takes both kinds of log, with values copied from the log's entry in Google's log list:
+
+```yaml
+additional_logs:
+  - operator: "Google"                                   # RFC 6962 log: its "url"
+    description: "Google 'Argon2027h1' log"
+    url: https://ct.googleapis.com/logs/us1/argon2027h1/
+  - operator: "Example Operator"                         # static CT (tiled) log:
+    description: "Example 'Log2027h1' static CT log"     # its "monitoring_url" and "key"
+    monitoring_url: https://mon.log2027h1.example.com/
+    key: MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE...
+```
+
+A tiled log is read from its monitoring URL; its submission URL may be given as `url` but is not used. The key, base64 exactly as in the log list, verifies the log's signed checkpoints; an entry with a missing or malformed key is skipped with a message. In `ct_index_file`, a tiled log is keyed by its monitoring URL without `https://` or the trailing slash, and `--create-index-file` records it from its current checkpoint.
 
 ---
 
@@ -645,7 +660,7 @@ The server monitors both log types transparently:
 | **Regular** | RFC 6962 | `GET /ct/v1/get-entries` batch scanner |
 | **Tiled** | Static CT API (sunlight) | Tile-based iterator with signature verification |
 
-Tiled logs are discovered automatically from the Google log list alongside regular logs. Their workers use verified checkpoint fetches (public key from the log list) and process entries in batches of up to 500 per 30-second polling cycle to avoid unbounded catch-up spikes. Chain data is not available for tiled log entries; `chain` is returned as an empty array for those certificates.
+Tiled logs are discovered automatically from the Google log list alongside regular logs, and can also be listed in `additional_logs` by monitoring URL and key (see [Watching only chosen logs from chosen positions](#watching-only-chosen-logs-from-chosen-positions)). Reading them needs a User-Agent with an email address or a `+https://` URL; the default has one, and the server warns at startup if a `certstream-ua` file does not. Their workers use verified checkpoint fetches (public key from the log list) and process entries in batches of up to 500 per 30-second polling cycle to avoid unbounded catch-up spikes. Chain data is not available for tiled log entries; `chain` is returned as an empty array for those certificates.
 
 ---
 

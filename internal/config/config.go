@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"crypto/x509"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
@@ -29,10 +31,40 @@ type ServerConfig struct {
 	Whitelist   []string `yaml:"whitelist"`
 }
 
+// LogConfig is a log listed in general.additional_logs.
+//
+// An RFC 6962 log needs only URL. A static CT (tiled) log is given by
+// MonitoringURL and Key instead; URL, its submission URL, is optional and
+// unused. Both come from the log's entry in the log list (submission_url,
+// monitoring_url and key).
 type LogConfig struct {
 	Operator    string `yaml:"operator"`
 	URL         string `yaml:"url"`
 	Description string `yaml:"description"`
+
+	// MonitoringURL marks a static CT log: the prefix its checkpoint and
+	// tiles are read from.
+	MonitoringURL string `yaml:"monitoring_url"`
+	// Key is the static CT log's public key, base64 DER as in the log list.
+	// It verifies the log's signed checkpoints.
+	Key string `yaml:"key"`
+}
+
+// IsTiled reports whether the entry is a static CT (tiled) log.
+func (l LogConfig) IsTiled() bool { return l.MonitoringURL != "" }
+
+// PublicKey decodes Key.
+func (l LogConfig) PublicKey() ([]byte, error) {
+	der, err := base64.StdEncoding.DecodeString(strings.TrimSpace(l.Key))
+	if err != nil {
+		return nil, fmt.Errorf("key is not base64: %w", err)
+	}
+
+	if _, err := x509.ParsePKIXPublicKey(der); err != nil {
+		return nil, fmt.Errorf("key is not a public key: %w", err)
+	}
+
+	return der, nil
 }
 
 type BufferSizes struct {
@@ -412,12 +444,37 @@ func validateConfig(config *Config) bool {
 	var validLogs []LogConfig
 	if len(config.General.AdditionalLogs) > 0 {
 		for _, ctLog := range config.General.AdditionalLogs {
+			if ctLog.IsTiled() {
+				if !URLRegex.MatchString(ctLog.MonitoringURL) {
+					log.Printf("Ignoring additional tiled log: invalid monitoring_url %q\n", ctLog.MonitoringURL)
+					continue
+				}
+
+				if ctLog.Key == "" {
+					log.Printf("Ignoring additional tiled log %q: no key (copy the log's \"key\" from the log list)\n", ctLog.MonitoringURL)
+					continue
+				}
+
+				if _, err := ctLog.PublicKey(); err != nil {
+					log.Printf("Ignoring additional tiled log %q: %v\n", ctLog.MonitoringURL, err)
+					continue
+				}
+
+				validLogs = append(validLogs, ctLog)
+
+				continue
+			}
+
 			if !URLRegex.MatchString(ctLog.URL) {
 				log.Println("Ignoring invalid additional log URL: ", ctLog.URL)
 				continue
 			}
 
 			validLogs = append(validLogs, ctLog)
+		}
+
+		if len(validLogs) == 0 && config.General.DisableDefaultLogs {
+			log.Fatalln("Default logs are disabled, and none of the additional logs is valid. Please fix them, or enable default logs.")
 		}
 	} else if len(config.General.AdditionalLogs) == 0 && config.General.DisableDefaultLogs {
 		log.Fatalln("Default logs are disabled, but no additional logs are configured. Please add at least one log to the config or enable default logs.")

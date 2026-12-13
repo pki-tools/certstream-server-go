@@ -1,6 +1,11 @@
 package config
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
 	"runtime"
 	"testing"
 )
@@ -208,5 +213,44 @@ prometheus:
 
 	if w := unknownSettings([]byte("general:\n  disable_default_logs: true\n")); len(w) != 0 {
 		t.Errorf("valid config gave warnings: %q", w)
+	}
+}
+
+// A static CT log in additional_logs needs monitoring_url and a valid key;
+// url is optional for it.
+func TestAdditionalTiledLogValidation(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	der, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key := base64.StdEncoding.EncodeToString(der)
+
+	c := validBase()
+	c.General.DisableDefaultLogs = true
+	c.General.AdditionalLogs = []LogConfig{
+		{Operator: "A", MonitoringURL: "https://mon.example.com/2027h1/", Key: key}, // kept
+		{Operator: "A", MonitoringURL: "https://mon.example.com/2027h2/"},           // no key
+		{Operator: "A", MonitoringURL: "https://mon.example.com/2028h1/", Key: "x"}, // not base64
+		{Operator: "A", MonitoringURL: "not a url", Key: key},                       // bad URL
+		{Operator: "A", URL: "https://ct.example.com/rfc6962/"},                     // RFC 6962, kept
+	}
+
+	if !validateConfig(c) {
+		t.Fatal("config rejected")
+	}
+
+	got := c.General.AdditionalLogs
+	if len(got) != 2 || !got[0].IsTiled() || got[0].MonitoringURL != "https://mon.example.com/2027h1/" || got[1].IsTiled() {
+		t.Fatalf("kept %+v", got)
+	}
+
+	if der, err := got[0].PublicKey(); err != nil || len(der) == 0 {
+		t.Errorf("PublicKey() = %d bytes, %v", len(der), err)
 	}
 }

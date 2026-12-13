@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Check for retired CT logs and prevent them from being watched / stop watching them (#77)
 - Accept websocket connections from all origins
 - Option to disable the default logs provided by Google - see sample config "disable_default_logs"
+- Static CT (tiled) logs can be listed in `additional_logs` by `monitoring_url` and `key`, and `--create-index-file` now records tiled logs too
 - `certstream-clickhouse`, a standalone loader that inserts the stream into the ClickHouse schema in `ct_db_schema.sql`, built and published with each release
 - `certstream-backfill`, which imports certificate data exported from BigQuery as Parquet (from Google Cloud Storage or local files) into the same ClickHouse table, built and published with each release
 ### Changed
@@ -24,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A config without a `webserver` section (or with it indented under another section) no longer stops the server with "Webhook listen IP is not a valid IP:"; missing listen address, port and paths take their defaults
 - A missing `domains_only_url` no longer moves the full stream to `/domains-only`, and `lite_url` is now checked itself rather than `full_url`
 - Unknown or misplaced config settings are now reported with their line number instead of being silently ignored
+- The default User-Agent lacked the "+https://" contact URL the static CT client requires, so tiled logs could not be read without a `certstream-ua` file; it now has one, and a `certstream-ua` value without contact details is warned about
 ### Docs
 
 ## [v1.8.2] - 2025-11-22
