@@ -471,8 +471,12 @@ func (w *Watcher) CreateIndexFile(filePath string) error {
 }
 
 // tiledTreeSize returns the size of a static CT log from its latest
-// checkpoint, verified with the log's key.
+// checkpoint, verified with the log's key. It gives up after
+// checkpointTimeout, so one unreachable log cannot hold up the others.
 func tiledTreeSize(ctx context.Context, tiledLog *loglist3.TiledLog) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, checkpointTimeout)
+	defer cancel()
+
 	key, err := x509.ParsePKIXPublicKey(tiledLog.Key)
 	if err != nil {
 		return 0, fmt.Errorf("parsing key: %w", err)
@@ -483,6 +487,7 @@ func tiledTreeSize(ctx context.Context, tiledLog *loglist3.TiledLog) (uint64, er
 		PublicKey:        key,
 		HTTPClient:       &http.Client{Timeout: 10 * time.Second},
 		UserAgent:        userAgent,
+		Logger:           checkpointRetryLogger(tiledLog.MonitoringURL),
 	})
 	if err != nil {
 		return 0, err

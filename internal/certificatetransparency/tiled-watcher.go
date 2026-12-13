@@ -121,6 +121,7 @@ func (tw *tiledWorker) runWorker(ctx context.Context) error {
 		HTTPClient:       hc,
 		UserAgent:        userAgent,
 		Timeout:          5 * time.Minute,
+		Logger:           checkpointRetryLogger(tw.monitoringURL),
 	})
 	if err != nil {
 		log.Printf("Error creating sunlight client: %s\n", err)

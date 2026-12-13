@@ -1,6 +1,7 @@
 package certificatetransparency
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -8,13 +9,17 @@ import (
 	"crypto/sha256"
 	stdx509 "crypto/x509"
 	"encoding/base64"
+	"log"
+	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"filippo.io/sunlight"
 	"filippo.io/torchwood"
 	ct "github.com/google/certificate-transparency-go"
+	"github.com/google/certificate-transparency-go/loglist3"
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/mod/sumdb/note"
 
@@ -172,5 +177,48 @@ func TestDefaultUserAgentAcceptedForTiledLogs(t *testing.T) {
 
 	if userAgentContactOK("Certstream Server (github.com/example)") {
 		t.Error("a user agent without contact details passed the check")
+	}
+}
+
+// A log that keeps failing used to hold up --create-index-file for minutes
+// with no output. Its retries are now logged, and it is given up on after
+// checkpointTimeout.
+func TestCheckpointRetriesLoggedAndBounded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	prevTimeout := checkpointTimeout
+	checkpointTimeout = 3 * time.Second
+
+	var buf bytes.Buffer
+
+	prevOut := log.Writer()
+	log.SetOutput(&buf)
+
+	t.Cleanup(func() {
+		checkpointTimeout = prevTimeout
+		log.SetOutput(prevOut)
+	})
+
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	der, _ := stdx509.MarshalPKIXPublicKey(&key.PublicKey)
+
+	start := time.Now()
+	_, err := tiledTreeSize(context.Background(), &loglist3.TiledLog{MonitoringURL: srv.URL + "/", Key: der})
+	took := time.Since(start)
+
+	if err == nil {
+		t.Fatal("no error from a log answering 503")
+	}
+
+	if took > 5*time.Second {
+		t.Errorf("gave up after %s, want about %s", took, checkpointTimeout)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "retry 1 of 4 in 1s") || !strings.Contains(out, "503") {
+		t.Errorf("retries not logged; log was:\n%s", out)
 	}
 }

@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Accept websocket connections from all origins
 - Option to disable the default logs provided by Google - see sample config "disable_default_logs"
 - Static CT (tiled) logs can be listed in `additional_logs` by `monitoring_url` and `key`, and `--create-index-file` now records tiled logs too
+- A tiled log's checkpoint retries (on connection failures, timeouts, 429 and 5xx) are now logged, with the reason and the wait, instead of passing silently for up to several minutes; `--create-index-file` gives up on a tiled log after 60 seconds
 - `certstream-clickhouse`, a standalone loader that inserts the stream into the ClickHouse schema in `ct_db_schema.sql`, built and published with each release
 - `certstream-backfill`, which imports certificate data exported from BigQuery as Parquet (from Google Cloud Storage or local files) into the same ClickHouse table, built and published with each release
 ### Changed
