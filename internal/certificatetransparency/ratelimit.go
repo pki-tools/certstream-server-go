@@ -106,6 +106,10 @@ func (t *rateLimitTransport) RoundTrip(req *http.Request) (*http.Response, error
 		recordRateLimit(t.logURL, t.logName, resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
 
+	if isAccessDenied(resp.StatusCode) {
+		noteAccessDenied(t.logURL, t.logName, req, resp)
+	}
+
 	if requested > 0 && resp.StatusCode == http.StatusOK && resp.Body != nil {
 		logURL, logName := t.logURL, t.logName
 		resp.Body = newEntryCountingBody(resp.Body, func(returned int64) {
