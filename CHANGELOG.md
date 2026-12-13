@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Properly remove stopped ct log workers (#74)
 - Added missing fields certificatePolicies and ctlPoisonByte (#85)
 - Prevent race condition caused by simultaneous rw access to logmetrics
+- A config without a `webserver` section (or with it indented under another section) no longer stops the server with "Webhook listen IP is not a valid IP:"; missing listen address, port and paths take their defaults
+- A missing `domains_only_url` no longer moves the full stream to `/domains-only`, and `lite_url` is now checked itself rather than `full_url`
+- Unknown or misplaced config settings are now reported with their line number instead of being silently ignored
 ### Docs
 
 ## [v1.8.2] - 2025-11-22

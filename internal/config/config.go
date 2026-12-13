@@ -1,6 +1,9 @@
 package config
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -216,6 +219,7 @@ func parseConfigFromFile(configFile string) (*Config, error) {
 }
 
 // parseConfigFromBytes parses the config bytes and returns a filled Config struct.
+// Settings the server does not know are ignored, with a warning for each.
 func parseConfigFromBytes(data []byte) (*Config, error) {
 	var config Config
 
@@ -224,7 +228,39 @@ func parseConfigFromBytes(data []byte) (*Config, error) {
 		return &config, err
 	}
 
+	for _, w := range unknownSettings(data) {
+		log.Println(w)
+	}
+
 	return &config, nil
+}
+
+var unknownFieldRe = regexp.MustCompile(`^line (\d+): field (\S+) not found in type`)
+
+// unknownSettings returns a warning for each setting in data that the
+// server does not know. Such a setting is ignored, which usually means it is
+// misspelt or indented under the wrong section; a whole section in the wrong
+// place would otherwise go unnoticed until its settings were found missing.
+func unknownSettings(data []byte) []string {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+
+	var strict Config
+
+	var te *yaml.TypeError
+	if err := dec.Decode(&strict); !errors.As(err, &te) {
+		return nil
+	}
+
+	var out []string
+
+	for _, e := range te.Errors {
+		if m := unknownFieldRe.FindStringSubmatch(e); m != nil {
+			out = append(out, fmt.Sprintf("config line %s: unknown setting %q is ignored; check its spelling and indentation", m[1], m[2]))
+		}
+	}
+
+	return out
 }
 
 // validateConfig validates the config values and sets defaults for missing values.
@@ -247,41 +283,51 @@ func defaultNumWorkers() int {
 
 func validateConfig(config *Config) bool {
 	// Still matches invalid IP addresses but good enough for detecting completely wrong formats
-	URLPathRegex := regexp.MustCompile(`^(/[a-zA-Z0-9\-._]+)+$`)
+	// A path such as /full-stream, or / alone.
+	URLPathRegex := regexp.MustCompile(`^/([a-zA-Z0-9\-._]+(/[a-zA-Z0-9\-._]+)*)?$`)
 	URLRegex := regexp.MustCompile(`^https?://[a-zA-Z0-9\-._]+(:[0-9]+)?(/[a-zA-Z0-9\-._]+)*/?$`)
 
-	// Check webserver config
-	if config.Webserver.ListenAddr == "" || net.ParseIP(config.Webserver.ListenAddr) == nil {
-		log.Fatalln("Webhook listen IP is not a valid IP: ", config.Webserver.ListenAddr)
+	// Check webserver config. A setting left out takes its default from
+	// config.sample.yaml, so a config without a webserver section still
+	// starts; a setting given but invalid stops the server.
+	if config.Webserver.ListenAddr == "" {
+		log.Println("webserver.listen_addr is not set; listening on all interfaces (0.0.0.0)")
+		config.Webserver.ListenAddr = "0.0.0.0"
+	} else if net.ParseIP(config.Webserver.ListenAddr) == nil {
+		log.Fatalf("webserver.listen_addr %q is not an IP address; use one such as 0.0.0.0, 127.0.0.1 or ::\n", config.Webserver.ListenAddr)
 		return false
 	}
 
 	if config.Webserver.ListenPort == 0 {
-		log.Fatalln("Webhook listen port is not set")
+		log.Println("webserver.listen_port is not set; using 8080")
+		config.Webserver.ListenPort = 8080
+	}
+
+	for _, p := range []struct {
+		name  string
+		value *string
+		def   string
+	}{
+		{"full_url", &config.Webserver.FullURL, "/full-stream"},
+		{"lite_url", &config.Webserver.LiteURL, "/"},
+		{"domains_only_url", &config.Webserver.DomainsOnlyURL, "/domains-only"},
+	} {
+		switch {
+		case *p.value == "":
+			log.Printf("webserver.%s is not set; using %q\n", p.name, p.def)
+			*p.value = p.def
+		case !URLPathRegex.MatchString(*p.value):
+			log.Printf("webserver.%s %q is not a path such as /full-stream; using %q\n", p.name, *p.value, p.def)
+			*p.value = p.def
+		}
+	}
+
+	if config.Webserver.FullURL == config.Webserver.LiteURL ||
+		config.Webserver.FullURL == config.Webserver.DomainsOnlyURL ||
+		config.Webserver.LiteURL == config.Webserver.DomainsOnlyURL {
+		log.Fatalf("webserver.full_url (%q), lite_url (%q) and domains_only_url (%q) must all be different\n",
+			config.Webserver.FullURL, config.Webserver.LiteURL, config.Webserver.DomainsOnlyURL)
 		return false
-	}
-
-	if config.Webserver.FullURL == "" || !URLPathRegex.MatchString(config.Webserver.FullURL) {
-		log.Println("Webhook full URL is not set or does not match pattern '/...'")
-		config.Webserver.FullURL = "/full-stream"
-	}
-
-	if config.Webserver.LiteURL == "" || !URLPathRegex.MatchString(config.Webserver.FullURL) {
-		log.Println("Webhook lite URL is not set or does not match pattern '/...'")
-		config.Webserver.LiteURL = "/"
-	}
-
-	if config.Webserver.DomainsOnlyURL == "" || !URLPathRegex.MatchString(config.Webserver.DomainsOnlyURL) {
-		log.Println("Webhook domains only URL is not set or does not match pattern '/...'")
-		config.Webserver.FullURL = "/domains-only"
-	}
-
-	if config.Webserver.FullURL == config.Webserver.LiteURL {
-		log.Fatalln("Webhook full URL is the same as lite URL - please fix the config!")
-	}
-
-	if config.Webserver.DomainsOnlyURL == "" {
-		config.Webserver.FullURL = "/domains-only"
 	}
 
 	var validProxies []ProxyConfig
@@ -332,14 +378,18 @@ func validateConfig(config *Config) bool {
 	}
 
 	if config.Prometheus.Enabled {
-		if config.Prometheus.ListenAddr == "" || net.ParseIP(config.Prometheus.ListenAddr) == nil {
-			log.Fatalln("Metrics export IP is not a valid IP")
+		// Left out, metrics are served on the websocket listener.
+		if config.Prometheus.ListenAddr == "" {
+			log.Printf("prometheus.listen_addr is not set; using webserver.listen_addr (%s)\n", config.Webserver.ListenAddr)
+			config.Prometheus.ListenAddr = config.Webserver.ListenAddr
+		} else if net.ParseIP(config.Prometheus.ListenAddr) == nil {
+			log.Fatalf("prometheus.listen_addr %q is not an IP address; use one such as 0.0.0.0, 127.0.0.1 or ::\n", config.Prometheus.ListenAddr)
 			return false
 		}
 
 		if config.Prometheus.ListenPort == 0 {
-			log.Fatalln("Metrics export port is not set")
-			return false
+			log.Printf("prometheus.listen_port is not set; using webserver.listen_port (%d)\n", config.Webserver.ListenPort)
+			config.Prometheus.ListenPort = config.Webserver.ListenPort
 		}
 
 		if config.Prometheus.Whitelist == nil {

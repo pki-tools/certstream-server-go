@@ -110,3 +110,103 @@ func TestDefaultNumWorkersScalesWithCores(t *testing.T) {
 		t.Errorf("defaultNumWorkers() = %d, must be capped at 4", got)
 	}
 }
+
+// A config with only a general section (as in an example that shows just the
+// settings it is about) used to stop the server with "Webhook listen IP is
+// not a valid IP:". Missing webserver settings now take their defaults.
+func TestMissingWebserverSectionTakesDefaults(t *testing.T) {
+	c, err := parseConfigFromBytes([]byte(`
+general:
+  disable_default_logs: true
+  additional_logs:
+    - url: https://ct.googleapis.com/logs/us1/argon2027h1/
+      operator: "Google"
+      description: "Google 'Argon2027h1' log"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !validateConfig(c) {
+		t.Fatal("config rejected")
+	}
+
+	w := c.Webserver
+	if w.ListenAddr != "0.0.0.0" || w.ListenPort != 8080 || w.FullURL != "/full-stream" || w.LiteURL != "/" || w.DomainsOnlyURL != "/domains-only" {
+		t.Errorf("webserver defaults = %+v", w)
+	}
+}
+
+// A missing domains_only_url used to be "defaulted" into full_url instead,
+// moving the full stream to /domains-only.
+func TestMissingDomainsOnlyURLKeepsFullURL(t *testing.T) {
+	c := validBase()
+	c.Webserver.FullURL = "/full"
+	c.Webserver.LiteURL = "/lite"
+	c.Webserver.DomainsOnlyURL = ""
+
+	if !validateConfig(c) {
+		t.Fatal("config rejected")
+	}
+
+	if c.Webserver.FullURL != "/full" || c.Webserver.LiteURL != "/lite" || c.Webserver.DomainsOnlyURL != "/domains-only" {
+		t.Errorf("paths = %q, %q, %q", c.Webserver.FullURL, c.Webserver.LiteURL, c.Webserver.DomainsOnlyURL)
+	}
+}
+
+func TestInvalidPathsFallBackToDefaults(t *testing.T) {
+	c := validBase()
+	c.Webserver.LiteURL = "no-slash"
+
+	if !validateConfig(c) {
+		t.Fatal("config rejected")
+	}
+
+	if c.Webserver.LiteURL != "/" {
+		t.Errorf("lite_url = %q, want the default /", c.Webserver.LiteURL)
+	}
+}
+
+func TestPrometheusDefaultsToWebserverListener(t *testing.T) {
+	c := validBase()
+	c.Prometheus.Enabled = true
+
+	if !validateConfig(c) {
+		t.Fatal("config rejected")
+	}
+
+	if c.Prometheus.ListenAddr != "127.0.0.1" || c.Prometheus.ListenPort != 8080 {
+		t.Errorf("prometheus listener = %s:%d", c.Prometheus.ListenAddr, c.Prometheus.ListenPort)
+	}
+}
+
+// A section indented under the wrong parent is ignored by YAML; it is now
+// reported, with its line, instead of silently left out.
+func TestUnknownSettingsAreReported(t *testing.T) {
+	got := unknownSettings([]byte(`general:
+  disable_default_logs: true
+  webserver:
+    listen_addr: "0.0.0.0"
+prometheus:
+  enabeld: true
+`))
+
+	want := []string{
+		`config line 3: unknown setting "webserver" is ignored; check its spelling and indentation`,
+		`config line 6: unknown setting "enabeld" is ignored; check its spelling and indentation`,
+	}
+
+	if len(got) != len(want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("warning %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	if w := unknownSettings([]byte("general:\n  disable_default_logs: true\n")); len(w) != 0 {
+		t.Errorf("valid config gave warnings: %q", w)
+	}
+}
