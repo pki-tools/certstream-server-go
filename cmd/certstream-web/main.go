@@ -43,6 +43,12 @@ Commands:
                               with -no-email, or no SMTP settings, print the link instead
   revoke EMAIL...             remove access and end the user's sessions
   users                       list users
+  ai-grant EMAIL...           let invited users use the Ask page
+  ai-revoke EMAIL...          stop them using it
+  ai-check [-model M]         test the ai settings: ClickHouse grants and each model
+  ai-usage [-days N]          questions, tokens and cost per model and per user
+  eval [-model M]... [-file F] [-only TEXT] [-v]
+                              ask test questions and score each model's answers
 
 Flags:
 `, os.Args[0])
@@ -83,6 +89,16 @@ Flags:
 		err = revoke(store, args)
 	case "users":
 		err = listUsers(store)
+	case "ai-grant":
+		err = setAI(store, args, true)
+	case "ai-revoke":
+		err = setAI(store, args, false)
+	case "ai-check":
+		err = aiCheck(cfg, args)
+	case "ai-usage":
+		err = aiUsage(store, args)
+	case "eval":
+		err = evalRun(cfg, args)
 	default:
 		flag.Usage()
 		os.Exit(2)
@@ -236,7 +252,7 @@ func listUsers(store *Store) error {
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "EMAIL\tSTATUS\tINVITED\tLAST SIGN-IN\tINVITED BY")
+	fmt.Fprintln(tw, "EMAIL\tSTATUS\tASK PAGE\tINVITED\tLAST SIGN-IN\tINVITED BY")
 
 	for _, u := range users {
 		status := "active"
@@ -249,7 +265,12 @@ func listUsers(store *Store) error {
 			last = u.LastLogin.Format("2006-01-02 15:04")
 		}
 
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", u.Email, status, u.InvitedAt.Format("2006-01-02"), last, u.InvitedBy)
+		ai := "no"
+		if u.AI {
+			ai = "yes"
+		}
+
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", u.Email, status, ai, u.InvitedAt.Format("2006-01-02"), last, u.InvitedBy)
 	}
 
 	return tw.Flush()

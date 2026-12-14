@@ -32,6 +32,9 @@ type Server struct {
 	schemaMu   sync.Mutex
 	schema     []byte
 	schemaTime time.Time
+
+	// agent answers questions on the Ask page; nil when it is off.
+	agent *Agent
 }
 
 type ctxKey struct{}
@@ -54,14 +57,37 @@ func newServer(cfg *Config, store *Store) (*Server, error) {
 		return nil, err
 	}
 
-	return &Server{
+	s := &Server{
 		cfg:     cfg,
 		store:   store,
 		mailer:  &Mailer{cfg: cfg.SMTP},
 		ch:      ch,
 		tmpl:    tmpl,
 		limiter: newLimiter(10, 15*time.Minute),
-	}, nil
+	}
+
+	if cfg.AI.Enabled {
+		s.agent = newAgent(cfg, ch)
+
+		// A model's queries run as this ClickHouse user, so it must only be
+		// able to read the database.
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err := ch.checkGrants(ctx, cfg.ClickHouse.Database)
+
+		cancel()
+
+		switch {
+		case err == nil:
+		case cfg.AI.AllowBroadGrants:
+			log.Printf("WARNING: %v (allowed by ai.allow_broad_grants)", err)
+		default:
+			log.Printf("The Ask page is OFF: %v. Use a ClickHouse user with only SELECT on the database, or set ai.allow_broad_grants for testing.", err)
+
+			s.agent = nil
+		}
+	}
+
+	return s, nil
 }
 
 func (s *Server) routes() http.Handler {
@@ -78,6 +104,10 @@ func (s *Server) routes() http.Handler {
 
 	mux.Handle("GET /{$}", s.page("search.html"))
 	mux.Handle("GET /sql", s.page("sql.html"))
+	mux.Handle("GET /ask", s.auth(http.HandlerFunc(s.askPage)))
+	mux.Handle("GET /api/ask/config", s.api(s.apiAskConfig))
+	mux.Handle("POST /api/ask", s.auth(http.HandlerFunc(s.apiAsk)))
+	mux.Handle("POST /api/ask/feedback", s.api(s.apiAskFeedback))
 
 	mux.Handle("GET /api/config", s.api(s.apiConfig))
 	mux.Handle("POST /api/search", s.api(s.apiSearch))
@@ -174,7 +204,7 @@ func (s *Server) auth(next http.Handler) http.Handler {
 
 func (s *Server) page(name string) http.Handler {
 	return s.auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.render(w, name, map[string]any{"User": userOf(r), "Path": r.URL.Path})
+		s.render(w, name, map[string]any{"User": userOf(r), "Path": r.URL.Path, "AI": s.aiAllowed(userOf(r))})
 	}))
 }
 
@@ -183,6 +213,7 @@ var pageTitles = map[string]string{
 	"auth.html":   "Sign in",
 	"search.html": "Search",
 	"sql.html":    "SQL",
+	"ask.html":    "Ask",
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, data map[string]any) {

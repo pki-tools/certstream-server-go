@@ -1,0 +1,145 @@
+# Questions for `certstream-web eval`. Each has a reference query; a model
+# passes when one of its panels returns the same rows (extra columns are
+# fine). ordered: the row order must match too. approx: numbers are
+# compared to two significant figures, for questions a model may answer
+# from cert_stats_daily (approximate) or from certs (exact). must_use: text
+# some panel's SQL must contain, such as the lookup table that makes it fast.
+#
+# "Yesterday" keeps the answers stable while new certificates arrive.
+
+- q: How many certificates were issued yesterday?
+  approx: true
+  sql: SELECT count() FROM ctlogs.certs FINAL WHERE not_before >= yesterday() AND not_before < today()
+
+- q: Which 10 CA owners issued the most certificates yesterday? Show the counts.
+  approx: true
+  ordered: true
+  sql: |
+    SELECT ca_owner, count() AS certs FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today()
+    GROUP BY ca_owner ORDER BY certs DESC LIMIT 10
+
+- q: List the 10 busiest issuing CAs (issuer CN) yesterday with their certificate counts.
+  approx: true
+  ordered: true
+  sql: |
+    SELECT issuer_cn, count() AS certs FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today()
+    GROUP BY issuer_cn ORDER BY certs DESC LIMIT 10
+
+- q: How many EV certificates were issued yesterday?
+  approx: true
+  sql: |
+    SELECT count() FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today() AND validation_type = 'ev'
+
+- q: Which CA owners issued EV certificates yesterday, and how many each?
+  approx: true
+  sql: |
+    SELECT ca_owner, count() AS certs FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today() AND validation_type = 'ev'
+    GROUP BY ca_owner
+
+- q: How many certificates of each validation type (dv, ov, ev, iv, unknown) were issued yesterday?
+  approx: true
+  sql: |
+    SELECT validation_type, count() FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today() GROUP BY validation_type
+
+- q: How many single-name, multi-name and wildcard certificates (cert_type) were issued yesterday?
+  approx: true
+  sql: |
+    SELECT cert_type, count() FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today() GROUP BY cert_type
+
+- q: What percentage of certificates issued yesterday use ECDSA keys? Give one number.
+  approx: true
+  sql: |
+    SELECT round(100 * countIf(key_type = 'ECDSA') / count(), 1) FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today()
+
+- q: List the RSA key sizes of certificates issued yesterday, with how many certificates have each.
+  approx: true
+  sql: |
+    SELECT key_size, count() FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today() AND key_type = 'RSA' GROUP BY key_size
+
+- q: How many certificates issued yesterday have more than 100 names?
+  approx: true
+  sql: |
+    SELECT count() FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today() AND san_count > 100
+
+- q: How many certificates issued yesterday are valid for more than 200 days?
+  approx: true
+  sql: |
+    SELECT count() FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today() AND dateDiff('day', not_before, not_after) > 200
+
+- q: Which 10 CT logs logged the most certificates issued yesterday? Show the log URL and count.
+  approx: true
+  ordered: true
+  sql: |
+    SELECT ct_log_url, count() AS certs FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today()
+    GROUP BY ct_log_url ORDER BY certs DESC LIMIT 10
+
+- q: How many certificates did Let's Encrypt issue on each of the last 7 days (not counting today)?
+  approx: true
+  ordered: true
+  sql: |
+    SELECT nb_date, uniqCombinedMerge(14)(certs) FROM ctlogs.cert_stats_daily
+    WHERE ca_owner = 'Let''s Encrypt' AND nb_date >= today() - 7 AND nb_date < today()
+    GROUP BY nb_date ORDER BY nb_date
+
+- q: How many certificates did DigiCert issue yesterday?
+  approx: true
+  sql: |
+    SELECT count() FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today() AND ca_owner = 'DigiCert'
+
+- q: Which 10 organisations received the most OV certificates yesterday?
+  approx: true
+  ordered: true
+  sql: |
+    SELECT subject_o, count() AS certs FROM ctlogs.certs FINAL
+    WHERE not_before >= yesterday() AND not_before < today() AND validation_type = 'ov' AND subject_o != ''
+    GROUP BY subject_o ORDER BY certs DESC LIMIT 10
+
+- q: How many currently valid certificates cover www.google.com, counting wildcards?
+  approx: true
+  must_use: [cert_fqdns]
+  sql: |
+    SELECT count() FROM ctlogs.certs FINAL
+    WHERE (not_before, serial_number) IN (SELECT not_before, serial_number FROM ctlogs.cert_fqdns
+        WHERE fqdn_rev IN ('com.google.www', 'com.google.*') AND na_date >= today())
+      AND not_after > now()
+
+- q: Which CA owners have issued certificates for github.com or any of its subdomains?
+  must_use: [cert_reg_domains]
+  sql: SELECT DISTINCT ca_owner FROM ctlogs.cert_reg_domains FINAL WHERE reg_domain = 'github.com'
+
+- q: How many currently valid certificates name microsoft.com or a subdomain of it?
+  approx: true
+  must_use: [cert_reg_domains]
+  sql: |
+    SELECT count() FROM ctlogs.certs FINAL
+    WHERE (not_before, serial_number) IN (SELECT not_before, serial_number FROM ctlogs.cert_reg_domains
+        WHERE reg_domain = 'microsoft.com' AND na_date >= today())
+      AND not_after > now()
+
+- q: Show the issuing CAs used for cloudflare.com certificates, with counts.
+  approx: true
+  must_use: [cert_reg_domains]
+  sql: |
+    SELECT issuer_cn, count() FROM ctlogs.cert_reg_domains FINAL
+    WHERE reg_domain = 'cloudflare.com' GROUP BY issuer_cn
+
+- q: Which 10 organisations with "bank" in their name have the most certificates?
+  approx: true
+  ordered: true
+  must_use: [cert_orgs]
+  sql: |
+    SELECT subject_o, count() AS certs FROM ctlogs.cert_orgs FINAL
+    WHERE positionCaseInsensitiveUTF8(subject_o, 'bank') > 0
+    GROUP BY subject_o ORDER BY certs DESC LIMIT 10

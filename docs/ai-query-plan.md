@@ -1,6 +1,7 @@
 # Plan: natural-language queries ("Ask") for certstream-web
 
-Status: draft plan, nothing built yet. Written 2026-12-14.
+Status: agreed 2026-12-14; phases 0 and 1 being built. See "Decisions"
+at the end.
 
 ## Goal
 
@@ -223,7 +224,7 @@ roughly 10 questions. Three controls keep spending bounded:
 
 - a per-user daily limit in certstream-web (`ai.daily_questions_per_user`,
   default 50);
-- a whole-site daily Neuron budget (`ai.daily_neuron_budget`): the page
+- a whole-site daily budget in dollars (`ai.daily_budget_usd`): the page
   refuses new questions once the estimate reaches it;
 - the gateway's own rate limit, as a backstop.
 
@@ -354,24 +355,12 @@ such as Claude Desktop query the data directly.
 
 ## Configuration (phase 1)
 
-```yaml
-ai:
-  enabled: true
-  account_id: "0123456789abcdef0123456789abcdef"
-  # Runtime token: Account → Workers AI → Read, and Account → AI Gateway →
-  # Run if the gateway requires authentication. Kept in a file readable
-  # only by the service.
-  api_token_file: /etc/certstream-web/cloudflare-token
-  gateway: certstream-web        # "" calls Workers AI directly, without a gateway
-  models: [...]                  # as above
-  default_model: "@cf/openai/gpt-oss-120b"
-  max_steps: 6
-  query_timeout: 30s
-  max_rows_estimate: 2000000000
-  send_rows: true
-  daily_questions_per_user: 50
-  daily_neuron_budget: 200000    # about $2.20 a day
-```
+The full, commented `ai:` section is in
+[`cmd/certstream-web/certstream-web.example.yaml`](../cmd/certstream-web/certstream-web.example.yaml).
+In short: `providers` (Workers AI with an account ID and optional gateway,
+or any OpenAI-compatible API with a base URL, each with an API key file),
+`models` (each naming its provider, a label, `mode: tools` or `json`, and
+prices per million tokens), `default_model`, and the limits above.
 
 Endpoints used (both OpenAI-compatible, so one client covers them):
 
@@ -449,147 +438,30 @@ Ongoing operation:
 
 ### `scripts/cloudflare-ai-setup.sh`
 
-Draft for phase 0, not yet run against a real account: this environment
-cannot reach Cloudflare. In particular, check these against the API
-reference when it is first run:
+The script is in the repository at
+[`scripts/cloudflare-ai-setup.sh`](../scripts/cloudflare-ai-setup.sh). It
+has not yet been run against a real account: this environment cannot reach
+Cloudflare. In particular, check these against the API reference when it
+is first run:
 
 - the gateway field `rate_limiting_technique`;
 - the shape of the `properties` field in the model search result.
 
-```bash
-#!/usr/bin/env bash
-# Prepare a Cloudflare account for certstream-web's Ask page: check tokens,
-# create or update the AI Gateway, find text-generation models that can
-# call tools, and print the matching certstream-web config.
-#
-#   CF_ACCOUNT_ID=... CF_SETUP_TOKEN=... CF_RUNTIME_TOKEN=... ./cloudflare-ai-setup.sh
-#
-# Optional: GATEWAY_ID (certstream-web), RATE_LIMIT (requests per minute, 60),
-# CACHE_TTL (seconds, 300), MODELS (space-separated IDs to test instead of
-# all text-generation models).
-set -euo pipefail
+## Decisions (agreed 2026-12-14)
 
-: "${CF_ACCOUNT_ID:?set CF_ACCOUNT_ID}"
-: "${CF_SETUP_TOKEN:?set CF_SETUP_TOKEN (AI Gateway Edit, Workers AI Read)}"
-: "${CF_RUNTIME_TOKEN:?set CF_RUNTIME_TOKEN (Workers AI Read, AI Gateway Run)}"
-GATEWAY_ID=${GATEWAY_ID:-certstream-web}
-RATE_LIMIT=${RATE_LIMIT:-60}
-CACHE_TTL=${CACHE_TTL:-300}
-
-command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
-
-API=https://api.cloudflare.com/client/v4
-ACCT=$API/accounts/$CF_ACCOUNT_ID
-
-# api TOKEN METHOD URL [JSON] prints the response body; fails on success=false.
-api() {
-  local token=$1 method=$2 url=$3 body=${4:-}
-  local out
-  out=$(curl -sS -X "$method" -H "Authorization: Bearer $token" \
-    -H 'Content-Type: application/json' ${body:+--data "$body"} "$url")
-  if [ "$(jq -r '.success // false' <<<"$out" 2>/dev/null)" != true ]; then
-    local why="no response"
-    [ -n "$out" ] && why=$(jq -c '.errors // .' <<<"$out" 2>/dev/null || printf '%s' "$out")
-    echo "$method $url failed: $why" >&2
-    return 1
-  fi
-  printf '%s' "$out"
-}
-
-verify_token() { # account-owned tokens and user tokens verify at different paths
-  api "$1" GET "$ACCT/tokens/verify" >/dev/null 2>&1 || api "$1" GET "$API/user/tokens/verify" >/dev/null
-}
-
-echo "== Checking tokens"
-verify_token "$CF_SETUP_TOKEN"   && echo "setup token: ok"
-verify_token "$CF_RUNTIME_TOKEN" && echo "runtime token: ok"
-
-echo "== AI Gateway '$GATEWAY_ID'"
-settings=$(jq -nc --argjson rl "$RATE_LIMIT" --argjson ttl "$CACHE_TTL" '{
-  cache_ttl: $ttl, cache_invalidate_on_update: true, collect_logs: true,
-  rate_limiting_interval: 60, rate_limiting_limit: $rl,
-  rate_limiting_technique: "sliding", authentication: true }')
-if api "$CF_SETUP_TOKEN" GET "$ACCT/ai-gateway/gateways/$GATEWAY_ID" >/dev/null 2>&1; then
-  api "$CF_SETUP_TOKEN" PUT "$ACCT/ai-gateway/gateways/$GATEWAY_ID" "$settings" >/dev/null
-  echo "updated"
-else
-  api "$CF_SETUP_TOKEN" POST "$ACCT/ai-gateway/gateways" \
-    "$(jq -c --arg id "$GATEWAY_ID" '. + {id: $id}' <<<"$settings")" >/dev/null
-  echo "created"
-fi
-
-echo "== Text-generation models"
-if [ -z "${MODELS:-}" ]; then
-  MODELS=""
-  page=1
-  while :; do
-    out=$(api "$CF_RUNTIME_TOKEN" GET "$ACCT/ai/models/search?task=Text%20Generation&per_page=100&page=$page")
-    names=$(jq -r '.result[].name' <<<"$out")
-    [ -z "$names" ] && break
-    MODELS="$MODELS $names"
-    # Show what the catalogue says each model can do.
-    jq -r '.result[] | "  \(.name)  \([.properties[]? | select(.property_id | test("function|json|context|deprecat|planned"; "i")) | "\(.property_id)=\(.value)"] | join(" "))"' <<<"$out"
-    page=$((page + 1))
-  done
-fi
-
-echo "== Testing tool calls through the gateway"
-URL="https://gateway.ai.cloudflare.com/v1/$CF_ACCOUNT_ID/$GATEWAY_ID/compat/chat/completions"
-passed=()
-for m in $MODELS; do
-  body=$(jq -nc --arg m "workers-ai/$m" '{
-    model: $m, max_tokens: 300,
-    messages: [{role: "user", content: "How many certificates did Lets Encrypt issue today? Use the tool."}],
-    tools: [{type: "function", function: {
-      name: "run_query", description: "Run a ClickHouse SQL query",
-      parameters: {type: "object", properties: {sql: {type: "string"}}, required: ["sql"]}}}]}')
-  start=$(date +%s%N)
-  out=$(curl -sS "$URL" -H "Authorization: Bearer $CF_RUNTIME_TOKEN" \
-    -H "cf-aig-authorization: Bearer $CF_RUNTIME_TOKEN" -H 'Content-Type: application/json' \
-    --data "$body" || true)
-  ms=$(( ($(date +%s%N) - start) / 1000000 ))
-  if jq -e '.choices[0].message.tool_calls[0].function.name == "run_query"' <<<"$out" >/dev/null 2>&1; then
-    printf '  %-55s tools: yes  %5d ms\n' "$m" "$ms"
-    passed+=("$m")
-  else
-    err=$(jq -r '.error.message // .errors[0].message // empty' <<<"$out" 2>/dev/null | head -c 100)
-    printf '  %-55s tools: no   %5d ms %s\n' "$m" "$ms" "$err"
-  fi
-done
-
-echo
-echo "== certstream-web config (edit labels; test with: certstream-web ai-check)"
-cat <<EOF
-ai:
-  enabled: true
-  account_id: "$CF_ACCOUNT_ID"
-  api_token_file: /etc/certstream-web/cloudflare-token
-  gateway: $GATEWAY_ID
-  models:
-EOF
-for m in "${passed[@]}"; do
-  printf '    - id: "%s"\n      label: "%s"\n      mode: tools\n' "$m" "${m##*/}"
-done
-[ ${#passed[@]} -gt 0 ] && printf '  default_model: "%s"\n' "${passed[0]}"
-```
-
-## Decisions for you
-
-The defaults I'd use unless told otherwise:
-
-1. **Who gets the Ask page:** every invited user, or only those flagged
-   with `certstream-web ai-grant EMAIL`? Default: every user, with the
-   per-user daily limit.
-2. **Budget:** default `daily_neuron_budget` of 200,000, about $2.20 a day,
-   or roughly 200 questions.
-3. **Row data to Cloudflare:** `send_rows: true` by default, since CT data
-   is public and the answers are noticeably better when the model can
-   check its results.
-4. **Saved dashboards:** visible to all users, or private to the owner
-   unless shared? Default: visible to all, which is simpler and suits a
-   small invited team.
-5. **Phase 4 (MCP):** in or out of scope for now? Default: out until
-   phases 0–2 are done.
+1. **Access:** only users flagged with `certstream-web ai-grant EMAIL`
+   (`ai-revoke` removes it). Others don't see the Ask page.
+2. **Budget:** a site-wide daily budget in US dollars (`ai.daily_budget_usd`,
+   default 2.20), estimated from each model's configured token prices, so
+   it works across providers. Plus the per-user daily limit (50).
+3. **Row data:** `send_rows: true` by default.
+4. **Saved dashboards:** visible to all users (phase 2).
+5. **MCP:** out of scope until phases 0–2 are done.
+6. **Providers:** pluggable. Each model in the config names a provider:
+   Workers AI (directly, or through an AI Gateway) or any OpenAI-compatible
+   API such as DeepSeek's (`base_url: https://api.deepseek.com`). DeepSeek
+   is tested alongside Workers AI in phase 0. Its API sends questions to
+   servers in China, which the README points out.
 
 ## Sources
 

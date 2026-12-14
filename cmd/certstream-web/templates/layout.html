@@ -16,6 +16,7 @@
   <nav>
     <a href="/" {{if eq .Path "/"}}aria-current="page"{{end}}>Search</a>
     <a href="/sql" {{if eq .Path "/sql"}}aria-current="page"{{end}}>SQL</a>
+    {{if .AI}}<a href="/ask" {{if eq .Path "/ask"}}aria-current="page"{{end}}>Ask</a>{{end}}
   </nav>
   <div class="who">
     <span>{{.User}}</span>

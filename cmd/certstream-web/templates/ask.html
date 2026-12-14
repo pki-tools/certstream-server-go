@@ -1,0 +1,49 @@
+{{define "ask.html"}}{{template "head" .}}
+<body>
+{{template "nav" .}}
+<main class="page">
+  <form class="ask" id="ask-form">
+    <textarea id="question" rows="2" maxlength="2000" aria-label="Question"
+      placeholder="Ask about the certificates, e.g. Which CAs issued the most EV certificates yesterday?"></textarea>
+    <div class="ask-bar">
+      <label class="hint" for="model">Model</label>
+      <select id="model"></select>
+      <button type="submit" class="primary" id="ask-btn">Ask</button>
+      <span class="hint" id="quota"></span>
+    </div>
+    <div class="examples" id="examples"></div>
+  </form>
+
+  <details class="progress" id="progress" open hidden>
+    <summary id="progress-summary">Working…</summary>
+    <ol id="steps"></ol>
+  </details>
+  <div class="error" id="ask-error" hidden></div>
+
+  <section class="dash" id="dash" hidden>
+    <header class="dash-head">
+      <h1 id="dash-title"></h1>
+      <span class="hint" id="dash-meta"></span>
+    </header>
+    <p class="answer" id="dash-answer"></p>
+    <div class="panels" id="panels"></div>
+    <div class="dash-foot">
+      <form class="followup" id="followup-form">
+        <input type="text" id="followup" autocomplete="off" aria-label="Follow-up question"
+          placeholder="Refine it: only EV certificates, by month instead, add a table…">
+        <button type="submit" class="tool">Refine</button>
+      </form>
+      <div class="feedback">
+        <span class="hint">Was this answer right?</span>
+        <button type="button" class="tool" data-fb="1" aria-pressed="false">Yes</button>
+        <button type="button" class="tool" data-fb="-1" aria-pressed="false">No</button>
+      </div>
+    </div>
+    <p class="hint">Answers are written by an AI model and can be wrong: check the SQL behind each panel.</p>
+  </section>
+</main>
+<script src="/static/table.js"></script>
+<script src="/static/ask.js"></script>
+</body>
+</html>
+{{end}}

@@ -59,3 +59,66 @@ limits:
   page_rows: 200       # rows the search table loads at a time
   sql_rows: 50000      # rows a SQL query returns to the browser
   export_rows: 1000000 # rows in a CSV or XLSX export
+
+# The Ask page: questions in plain language, answered with a dashboard of
+# panels by an AI model that writes ClickHouse SQL. Only users given access
+# with `certstream-web ai-grant EMAIL` see it. Check the setup with
+# `certstream-web ai-check`, and compare models with `certstream-web eval`.
+# Model names and prices change often: confirm them with the provider.
+ai:
+  enabled: false
+
+  # Where models are called. workers-ai is Cloudflare Workers AI, directly
+  # or through an AI Gateway (scripts/cloudflare-ai-setup.sh creates one);
+  # openai is any OpenAI-compatible API.
+  providers:
+    cloudflare:
+      type: workers-ai
+      account_id: "0123456789abcdef0123456789abcdef"
+      gateway: certstream-web          # leave out to call Workers AI directly
+      # A Cloudflare API token with Workers AI: Read (and AI Gateway: Run
+      # for an authenticated gateway).
+      api_key_file: /etc/certstream-web/cloudflare-token
+    # DeepSeek's own API. Note: questions and query results sent to it are
+    # processed and stored in China.
+    # deepseek:
+    #   type: openai
+    #   base_url: https://api.deepseek.com
+    #   api_key_file: /etc/certstream-web/deepseek-key
+
+  # The drop-down, in order. mode: tools for models that call tools (the
+  # default), json for those that do not. Prices are US dollars per
+  # million tokens, used for the daily budget and ai-usage.
+  models:
+    - id: "@cf/openai/gpt-oss-120b"
+      provider: cloudflare
+      label: "GPT-OSS 120B"
+      price_in: 0.35
+      price_out: 0.75
+    - id: "@cf/qwen/qwen3.8-27b"
+      provider: cloudflare
+      label: "Qwen 3.8 27B"
+      price_in: 0.45
+      price_out: 3.20
+    - id: "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+      provider: cloudflare
+      label: "Llama 3.3 70B"
+      mode: json
+      price_in: 0.29
+      price_out: 2.25
+    # - id: deepseek-flash
+    #   provider: deepseek
+    #   label: "DeepSeek Flash (DeepSeek API)"
+    #   price_in: 0.30
+    #   price_out: 1.20
+  default_model: "cloudflare:@cf/openai/gpt-oss-120b"
+
+  max_steps: 8                  # model calls per question
+  request_timeout: 2m           # per model call
+  query_timeout: 30s            # per query the model writes
+  max_rows_estimate: 2000000000 # refuse queries ClickHouse expects to read more rows
+  panel_rows: 5000              # rows per dashboard panel
+  send_rows: true               # let the model see the first 20 rows of its test queries
+  daily_questions_per_user: 50
+  daily_budget_usd: 2.20        # whole site, estimated from the prices above
+  # allow_broad_grants: false   # true lets it run with a ClickHouse user that can do more than SELECT (testing only)

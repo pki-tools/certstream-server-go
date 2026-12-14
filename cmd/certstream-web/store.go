@@ -28,6 +28,7 @@ type User struct {
 	InvitedBy string
 	Disabled  bool
 	LastLogin time.Time
+	AI        bool
 }
 
 const schema = `
@@ -75,7 +76,13 @@ func openStore(dir string) (*Store, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 
-	return &Store{db: db}, nil
+	s := &Store{db: db}
+	if err := s.migrateAI(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+
+	return s, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -135,7 +142,7 @@ func (s *Store) Revoke(email string) error {
 }
 
 func (s *Store) Users() ([]User, error) {
-	rows, err := s.db.Query(`SELECT email, invited_at, invited_by, disabled, last_login FROM users ORDER BY email`)
+	rows, err := s.db.Query(`SELECT email, invited_at, invited_by, disabled, last_login, ai FROM users ORDER BY email`)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +154,7 @@ func (s *Store) Users() ([]User, error) {
 		var u User
 
 		var invited, last int64
-		if err := rows.Scan(&u.Email, &invited, &u.InvitedBy, &u.Disabled, &last); err != nil {
+		if err := rows.Scan(&u.Email, &invited, &u.InvitedBy, &u.Disabled, &last, &u.AI); err != nil {
 			return nil, err
 		}
 

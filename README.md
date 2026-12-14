@@ -1007,6 +1007,45 @@ Without `smtp.host`, links are written to the log instead of emailed, which is e
 
 Put the server behind a reverse proxy that terminates TLS, set `public_url` to the https address (the session cookie is then `Secure`) and `behind_proxy: true` so rate limits see client addresses. [`cmd/certstream-web/certstream-web.service`](cmd/certstream-web/certstream-web.service) runs it under systemd.
 
+#### Ask page (questions in plain language)
+
+The Ask page turns a question such as "Which CAs issued the most EV certificates yesterday?" into a small dashboard: a short answer and up to six panels (a number, bar, column or line chart, pivot table or table), each backed by a ClickHouse query you can show, open in the SQL page or export. A box below the dashboard refines it with a follow-up question. The model works in steps:
+
+1. It looks up exact values, such as the `ca_owner` behind "Google".
+2. It tries queries and sees their first rows or errors.
+3. It submits the dashboard.
+
+Panels whose queries fail go back to the model to fix, up to twice.
+
+It is off until the `ai:` section of the config is enabled (see [`certstream-web.example.yaml`](cmd/certstream-web/certstream-web.example.yaml)), and only users given access see it:
+
+```
+certstream-web -config certstream-web.yaml ai-grant alice@example.com
+certstream-web -config certstream-web.yaml ai-revoke alice@example.com
+```
+
+**Models.** Any OpenAI-compatible chat API with tool calling works, and the drop-down can mix providers:
+
+- [Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/), called directly or through an AI Gateway, which adds logs, analytics and a rate limit. [`scripts/cloudflare-ai-setup.sh`](scripts/cloudflare-ai-setup.sh) checks the API tokens, creates the gateway, tests which current models call tools, and prints the config.
+- Others such as DeepSeek's API. Questions and query results sent to DeepSeek's API are processed in China.
+
+Models without tool calling can still be used with `mode: json`, which asks for the whole dashboard in one reply.
+
+**Checking and comparing:**
+
+- `certstream-web ai-check` tests the ClickHouse grants, the value hints and a request to each model, from the server.
+- `certstream-web eval` asks about 20 built-in test questions (or your own with `-file`) and scores each model's panels against reference queries, with time and cost per question. Run it to choose the models for the drop-down.
+- `certstream-web ai-usage` reports questions, tokens and estimated cost per model and per user.
+
+**Limits and safety:**
+
+- The model's queries run like SQL-page queries: read-only, with time and memory limits, through the same ClickHouse user.
+- ClickHouse checks that each is a single `SELECT`, and refuses queries it estimates would read more than `max_rows_estimate` rows.
+- The page will not start unless that ClickHouse user can do no more than `SELECT` on the database.
+- Results the model sees are marked as untrusted data, since certificate fields are chosen by whoever requested the certificate. Its answer is shown as plain text only.
+- Each user has a daily question limit, and the site has a daily budget estimated from the configured token prices.
+- Every question, its steps, tokens and cost are kept in `certstream-web.db`.
+
 ## Network requirements
 
 ### Outbound

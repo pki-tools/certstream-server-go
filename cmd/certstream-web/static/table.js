@@ -94,11 +94,11 @@ function barList(items, onPick) {
     fill.style.width = `${(100 * it.count) / max}%`;
     grid.append(
       h('div', { class: 'label', title: label }, label),
-      h('div', {
+      h('div', onPick ? {
         class: 'track', role: 'button', tabindex: 0, 'aria-label': `${label}: ${fmtN(it.count)}`,
         onclick: () => onPick(it.value),
         onkeydown: (e) => { if (e.key === 'Enter') onPick(it.value); },
-      }, fill),
+      } : { class: 'track static' }, fill),
       h('div', { class: 'val' }, fmtN(it.count)),
     );
   }
@@ -147,8 +147,10 @@ function columnChart(items, onPick, width) {
     for (const el of [p, hit]) {
       el.addEventListener('mousemove', (e) => tip.show(`${it.value}: ${fmtN(it.count)}`, e));
       el.addEventListener('mouseleave', () => tip.hide());
-      el.addEventListener('click', () => onPick(it.value));
-      el.style.cursor = 'pointer';
+      if (onPick) {
+        el.addEventListener('click', () => onPick(it.value));
+        el.style.cursor = 'pointer';
+      }
     }
   });
 
@@ -161,6 +163,134 @@ function columnChart(items, onPick, width) {
   }
   svg.setAttribute('aria-label', `Column chart of ${n} periods`);
   return svg;
+}
+
+// seriesChart draws several series over the same x values: a line chart,
+// or stacked columns. xs are the x labels in order; each series has one
+// value (or null) per x. Colours come from the --s1..--s8 palette, with a
+// legend, and hovering shows every series' value at that x.
+function seriesChart(xs, series, kind, width) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const W = Math.max(width || 0, 300), H = 240, left = 56, bottom = 22, top = 10;
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  svg.setAttribute('class', 'chart');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', `${kind === 'line' ? 'Line' : 'Stacked column'} chart of ${series.map((s) => s.name).join(', ')}`);
+  const mk = (tag, attrs, text) => {
+    const el = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    if (text != null) el.textContent = text;
+    svg.append(el);
+    return el;
+  };
+  const color = (i) => `var(--s${(i % 8) + 1})`;
+
+  const n = xs.length;
+  const totals = xs.map((_, j) => series.reduce((a, s) => a + (s.values[j] || 0), 0));
+  const peak = kind === 'line' ? Math.max(1, ...series.flatMap((s) => s.values.filter((v) => v != null))) : Math.max(1, ...totals);
+  const max = niceMax(peak);
+  const plotH = H - bottom - top, base = H - bottom;
+  for (const f of [0, 0.5, 1]) {
+    const y = base - f * plotH;
+    mk('line', { class: 'grid', x1: left, x2: W, y1: y, y2: y });
+    mk('text', { class: 'axis', x: left - 6, y: y + 4, 'text-anchor': 'end' }, compact(max * f));
+  }
+  const step = (W - left) / Math.max(n, 1);
+  const cx = (j) => left + (j + 0.5) * step;
+  const cy = (v) => base - (v / max) * plotH;
+
+  if (kind === 'line') {
+    series.forEach((s, i) => {
+      let d = '';
+      s.values.forEach((v, j) => {
+        if (v == null) return;
+        d += `${d && s.values[j - 1] != null ? 'L' : 'M'}${cx(j)},${cy(v)}`;
+      });
+      const path = mk('path', { d, fill: 'none', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+      path.style.stroke = color(i);
+      if (n <= 31) {
+        s.values.forEach((v, j) => {
+          if (v == null) return;
+          const c = mk('circle', { cx: cx(j), cy: cy(v), r: 4, 'stroke-width': 2 });
+          c.style.fill = color(i);
+          c.style.stroke = 'var(--bg)';
+        });
+      }
+    });
+  } else {
+    const w = Math.min(Math.max(step - 2, 0.5), 48);
+    xs.forEach((_, j) => {
+      let y = base;
+      series.forEach((s, i) => {
+        const v = s.values[j] || 0;
+        if (!v) return;
+        const hgt = (v / max) * plotH;
+        y -= hgt;
+        // The surface-coloured outline leaves a gap between segments.
+        const r = mk('rect', { x: cx(j) - w / 2, y, width: w, height: hgt, 'stroke-width': 1 });
+        r.style.fill = color(i);
+        r.style.stroke = 'var(--bg)';
+      });
+    });
+  }
+
+  // Hover: a guide line and every series' value at the nearest x.
+  const guide = mk('line', { class: 'guide', y1: top, y2: base, x1: 0, x2: 0, visibility: 'hidden' });
+  xs.forEach((x, j) => {
+    const hit = mk('rect', { x: left + j * step, y: top, width: step, height: plotH, fill: 'transparent' });
+    hit.addEventListener('mousemove', (e) => {
+      guide.setAttribute('x1', cx(j));
+      guide.setAttribute('x2', cx(j));
+      guide.setAttribute('visibility', 'visible');
+      const parts = series.map((s) => `${s.name}: ${s.values[j] == null ? '–' : fmtN(s.values[j])}`);
+      if (kind !== 'line' && series.length > 1) parts.push(`total: ${fmtN(totals[j])}`);
+      tip.show(`${x}\n${parts.join('\n')}`, e);
+    });
+    hit.addEventListener('mouseleave', () => { tip.hide(); guide.setAttribute('visibility', 'hidden'); });
+  });
+
+  const labels = n <= 1 ? [0] : [0, Math.floor((n - 1) / 2), n - 1];
+  for (const j of labels) {
+    if (xs[j] == null) continue;
+    const anchor = j === 0 ? 'start' : j === n - 1 ? 'end' : 'middle';
+    const x = j === 0 ? left : j === n - 1 ? W : cx(j);
+    mk('text', { class: 'axis', x, y: H - 6, 'text-anchor': anchor }, xs[j]);
+  }
+
+  const wrap = h('div', {}, svg);
+  if (series.length > 1) {
+    wrap.append(h('div', { class: 'legend' }, series.map((s, i) => {
+      const sw = h('span', { class: 'swatch' });
+      sw.style.background = color(i);
+      return h('span', { class: 'item' }, sw, s.name === '' ? '(empty)' : s.name);
+    })));
+  }
+  return wrap;
+}
+
+// longToSeries turns rows of (x, series, value) into x labels and at most
+// eight series, the largest seven and "Other".
+function longToSeries(rows, xi, si, vi) {
+  const xs = [...new Set(rows.map((r) => cellText(r[xi])))].sort();
+  const xIndex = new Map(xs.map((x, j) => [x, j]));
+  const totals = new Map();
+  for (const r of rows) {
+    const k = cellText(r[si]);
+    totals.set(k, (totals.get(k) || 0) + (Number(r[vi]) || 0));
+  }
+  let names = [...totals.keys()].sort((a, b) => totals.get(b) - totals.get(a));
+  const other = names.length > 8;
+  if (other) names = names.slice(0, 7);
+  const idx = new Map(names.map((k, i) => [k, i]));
+  const series = names.map((name) => ({ name, values: xs.map(() => null) }));
+  if (other) series.push({ name: 'Other', values: xs.map(() => null) });
+  for (const r of rows) {
+    const i = idx.has(cellText(r[si])) ? idx.get(cellText(r[si])) : series.length - 1;
+    const j = xIndex.get(cellText(r[xi]));
+    series[i].values[j] = (series[i].values[j] || 0) + (Number(r[vi]) || 0);
+  }
+  return { xs, series };
 }
 
 function niceMax(v) {

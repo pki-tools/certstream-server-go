@@ -36,6 +36,7 @@ type Config struct {
 	ClickHouse ClickHouseConfig `yaml:"clickhouse"`
 	SMTP       SMTPConfig       `yaml:"smtp"`
 	Limits     LimitsConfig     `yaml:"limits"`
+	AI         AIConfig         `yaml:"ai"`
 }
 
 type ClickHouseConfig struct {
@@ -208,7 +209,7 @@ func (c *Config) setDefaults() error {
 		l.ExportRows = 1000000
 	}
 
-	return nil
+	return c.AI.setDefaults()
 }
 
 // secureCookie reports whether the site is served over https.
