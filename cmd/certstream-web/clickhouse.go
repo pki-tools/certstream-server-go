@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -11,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -25,12 +28,20 @@ type CH struct {
 	cfg    ClickHouseConfig
 }
 
-func newCH(cfg ClickHouseConfig) *CH {
+func newCH(cfg ClickHouseConfig) (*CH, error) {
 	c := chcerts.NewClient(cfg.URL, cfg.User, cfg.Password)
+
+	tlsCfg, err := clickhouseTLS(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = tlsCfg
 
 	// Queries are bounded by max_execution_time and the request's context
 	// rather than a client timeout, which would also cut off long exports.
-	c.HTTP = &http.Client{}
+	c.HTTP = &http.Client{Transport: transport}
 
 	c.Settings = url.Values{}
 	c.Settings.Set("max_execution_time", strconv.Itoa(int(cfg.Timeout.Seconds())))
@@ -55,7 +66,36 @@ func newCH(cfg ClickHouseConfig) *CH {
 	// stops a query from changing any setting, including these limits.
 	c.Settings.Set("readonly", "1")
 
-	return &CH{client: c, cfg: cfg}
+	return &CH{client: c, cfg: cfg}, nil
+}
+
+// clickhouseTLS returns the TLS settings for an https ClickHouse URL.
+func clickhouseTLS(cfg ClickHouseConfig) (*tls.Config, error) {
+	t := &tls.Config{MinVersion: tls.VersionTLS12}
+
+	if cfg.CAFile != "" {
+		pem, err := os.ReadFile(cfg.CAFile)
+		if err != nil {
+			return nil, fmt.Errorf("clickhouse.ca_file: %w", err)
+		}
+
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("clickhouse.ca_file: no PEM certificates in %s", cfg.CAFile)
+		}
+
+		t.RootCAs = pool
+	}
+
+	if cfg.InsecureSkipVerify {
+		t.InsecureSkipVerify = true //nolint:gosec // explicitly requested in the config
+	}
+
+	return t, nil
 }
 
 type colMeta struct {

@@ -37,6 +37,12 @@ clickhouse:
   # Most memory a query may use, in bytes (max_memory_usage); 0 leaves
   # ClickHouse's setting.
   max_memory: 4000000000
+  # For an https url: a PEM file of extra CA certificates to trust, e.g.
+  # for a self-signed or private-CA certificate on ClickHouse.
+  # ca_file: /etc/certstream-web/clickhouse-ca.pem
+  # Or skip checking ClickHouse's certificate altogether. Still encrypted,
+  # but open to interception; use only on a network you trust.
+  # insecure_skip_verify: false
 
 # Outgoing mail for sign-in links. Leave host empty to have links written
 # to the log instead.

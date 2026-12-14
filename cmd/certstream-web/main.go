@@ -137,6 +137,10 @@ func serve(cfg *Config, store *Store) error {
 		_ = srv.Shutdown(shutdown)
 	}()
 
+	if cfg.ClickHouse.InsecureSkipVerify {
+		log.Printf("WARNING: clickhouse.insecure_skip_verify is set: ClickHouse's TLS certificate is not checked")
+	}
+
 	if !s.mailer.configured() {
 		log.Printf("SMTP is not configured: sign-in links will be written to this log")
 	}

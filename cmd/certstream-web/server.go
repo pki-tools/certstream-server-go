@@ -49,11 +49,16 @@ func newServer(cfg *Config, store *Store) (*Server, error) {
 		return nil, err
 	}
 
+	ch, err := newCH(cfg.ClickHouse)
+	if err != nil {
+		return nil, err
+	}
+
 	return &Server{
 		cfg:     cfg,
 		store:   store,
 		mailer:  &Mailer{cfg: cfg.SMTP},
-		ch:      newCH(cfg.ClickHouse),
+		ch:      ch,
 		tmpl:    tmpl,
 		limiter: newLimiter(10, 15*time.Minute),
 	}, nil

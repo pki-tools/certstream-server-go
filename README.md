@@ -986,6 +986,8 @@ CREATE USER web IDENTIFIED BY '...' SETTINGS readonly = 1;
 GRANT SELECT ON ctlogs.* TO web;
 ```
 
+For an `https` ClickHouse URL with a self-signed or private-CA certificate, set `clickhouse.ca_file` to the CA certificate (PEM). `clickhouse.insecure_skip_verify: true` turns certificate checking off altogether. The connection stays encrypted, but anyone who can intercept it could read the password and data, so the server logs a warning at startup.
+
 Each query carries `log_comment = 'certstream-web <email>'`, so `system.query_log` shows who ran it, and the SQL page logs each query with the user's address.
 
 #### Users and sign-in

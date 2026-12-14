@@ -51,6 +51,15 @@ type ClickHouseConfig struct {
 	// MaxMemory is ClickHouse's max_memory_usage for each query, in bytes.
 	// 0 leaves the server's setting.
 	MaxMemory int64 `yaml:"max_memory"`
+
+	// CAFile is a PEM file of CA certificates to trust for an https URL,
+	// in addition to the system's, e.g. for a self-signed certificate.
+	CAFile string `yaml:"ca_file"`
+
+	// InsecureSkipVerify turns off checking ClickHouse's TLS certificate.
+	// The connection is still encrypted, but anyone able to intercept it
+	// can read the password and the data. Prefer ca_file.
+	InsecureSkipVerify bool `yaml:"insecure_skip_verify"`
 }
 
 type SMTPConfig struct {
