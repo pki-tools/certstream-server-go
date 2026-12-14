@@ -37,6 +37,7 @@ type Config struct {
 	SMTP       SMTPConfig       `yaml:"smtp"`
 	Limits     LimitsConfig     `yaml:"limits"`
 	AI         AIConfig         `yaml:"ai"`
+	Certs      CertsConfig      `yaml:"certs"`
 }
 
 type ClickHouseConfig struct {
@@ -208,6 +209,8 @@ func (c *Config) setDefaults() error {
 	if l.ExportRows <= 0 {
 		l.ExportRows = 1000000
 	}
+
+	c.Certs.setDefaults()
 
 	return c.AI.setDefaults()
 }

@@ -77,7 +77,13 @@ func openStore(dir string) (*Store, error) {
 	}
 
 	s := &Store{db: db}
-	if err := s.migrateAI(); err != nil {
+
+	err = s.migrateAI()
+	if err == nil {
+		err = s.migrateCertCache()
+	}
+
+	if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}

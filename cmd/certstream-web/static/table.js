@@ -595,7 +595,10 @@ class ResultsView {
       for (const i of vis) tr.append(this.cell(row[i], row, this.meta[i]));
       tr.addEventListener('click', (e) => {
         if (e.target.closest('a') || window.getSelection().toString()) return;
-        this.toggleDetail(tr, row, vis.length);
+        // A row that identifies a certificate opens its details.
+        const key = typeof certKeyFromRow === 'function' && certKeyFromRow(this.meta, row);
+        if (key) openCert(key);
+        else this.toggleDetail(tr, row, vis.length);
       });
       frag.append(tr);
     });

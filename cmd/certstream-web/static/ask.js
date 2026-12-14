@@ -23,7 +23,10 @@ function miniTable(meta, rows) {
   let shown = 200, sortCol = -1, desc = false, data = rows;
 
   const draw = () => {
-    tbody.replaceChildren(...data.slice(0, shown).map((r) => h('tr', {}, meta.map((m, i) => {
+    tbody.replaceChildren(...data.slice(0, shown).map((r) => h('tr', certKeyFromRow(meta, r) ? {
+      class: 'row', title: 'Open this certificate',
+      onclick: () => { if (!window.getSelection().toString()) openCert(certKeyFromRow(meta, r)); },
+    } : {}, meta.map((m, i) => {
       const td = h('td', { class: isNumType(m.type) ? 'num' : isDateType(m.type) ? 'mono' : '' });
       const s = r[i] == null ? 'NULL' : cellText(r[i]);
       td.textContent = s;

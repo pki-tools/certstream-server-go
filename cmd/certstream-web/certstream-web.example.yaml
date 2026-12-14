@@ -55,6 +55,18 @@ smtp:
   # password_file: /etc/certstream-web/smtp-password
   from: "certstream <certs@example.com>"
 
+# Full certificates for the detail view, downloaded when a certificate is
+# opened: from crt.sh by its ID for rows backfilled from crt.sh, otherwise
+# from the CT log at ct_log_url (RFC 6962 get-entries, or static-CT tiles).
+certs:
+  cache_size: 500        # certificates kept in certstream-web.db; the oldest are removed first
+  timeout: 20s           # per download
+  crtsh_url: https://crt.sh
+  # Downloads to private, loopback and link-local addresses are refused, so
+  # a ct_log_url cannot be used to reach the local network. Set this if the
+  # server must go through an egress proxy on a private address.
+  allow_private: false
+
 limits:
   page_rows: 200       # rows the search table loads at a time
   sql_rows: 50000      # rows a SQL query returns to the browser

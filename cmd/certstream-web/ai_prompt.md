@@ -74,7 +74,7 @@ The dashboard:
   - pivot: counts by two fields. rows, cols = category columns, value = the numeric column.
   - note (optional): one sentence of caveats, e.g. "Counts are approximate."
 
-Prefer one or two good panels to many weak ones. Include a table panel when the user asks to see certificates.
+Prefer one or two good panels to many weak ones. Include a table panel when the user asks to see certificates; give it the columns not_before and lower(hex(serial_number)) AS serial, which let the user open each certificate's full details.
 
 # Examples
 

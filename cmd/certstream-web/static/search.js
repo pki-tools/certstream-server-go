@@ -21,11 +21,6 @@ const HIDDEN = ['subject_c', 'subject_st', 'extra', 'cert_type', 'key_type', 'ke
 
 const isExpired = (s) => Date.parse(`${s.replace(' ', 'T')}Z`) < Date.now();
 
-const searchLink = (mode, q, extra) => {
-  const p = new URLSearchParams({ mode, q, ...extra });
-  return `/?${p}`;
-};
-
 function nameList(s) {
   return s ? s.split(', ') : [];
 }
@@ -52,33 +47,6 @@ const renderers = {
   extra: (v, row, meta, td) => { td.classList.add('mono'); td.title = v; return v; },
   is_ca: (v) => (v ? 'yes' : ''),
 };
-
-function detail(row, meta) {
-  const get = (n) => row[meta.findIndex((m) => m.name === n)];
-  const dl = h('dl', { class: 'kv' });
-  const add = (label, node, cls) => dl.append(h('dt', {}, label), h('dd', { class: cls || '' }, node));
-
-  const names = nameList(get('sans'));
-  add(`Names (${names.length})`, names.map((n) => h('span', {}, h('a', { href: searchLink('fqdn', n) }, n))), 'names');
-  const domains = nameList(get('domains'));
-  if (domains.length) {
-    add('Reg-domains', domains.flatMap((d, i) => [i ? ', ' : '', h('a', { href: searchLink('domain', d, { sub: 1 }) }, d)]));
-  }
-  for (const m of meta) {
-    if (['sans', 'domains'].includes(m.name)) continue;
-    const v = get(m.name);
-    if (v === '' || v == null) continue;
-    let node = cellText(v);
-    if (m.name === 'subject_o') node = h('a', { href: searchLink('org', `"${v}"`) }, v);
-    if (m.name === 'issuer_cn' || m.name === 'ca_owner') node = h('a', { href: searchLink('ca', v) }, v);
-    add(LABELS[m.name] || m.name, node);
-  }
-
-  const fp = get('fingerprint');
-  const links = h('div', { class: 'links' },
-    h('a', { href: `https://crt.sh/?sha256=${fp}`, target: '_blank', rel: 'noopener noreferrer' }, 'View on crt.sh ↗'));
-  return h('div', {}, dl, links);
-}
 
 class RemoteSource {
   constructor(req, cfg) {
@@ -118,7 +86,7 @@ class RemoteSource {
 (async function main() {
   const form = $('#search-form');
   const mode = $('#mode'), q = $('#q'), sub = $('#subdomains'), exp = $('#expired');
-  const view = new ResultsView({ noun: 'certificates', storageKey: 'cw.cols.search', defaultHidden: HIDDEN, renderers, detail, labels: LABELS });
+  const view = new ResultsView({ noun: 'certificates', storageKey: 'cw.cols.search', defaultHidden: HIDDEN, renderers, labels: LABELS });
 
   let cfg;
   try { cfg = await api('/api/config'); } catch (e) { view.root.hidden = false; view.setError(e); return; }

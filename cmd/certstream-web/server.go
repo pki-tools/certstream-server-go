@@ -35,6 +35,9 @@ type Server struct {
 
 	// agent answers questions on the Ask page; nil when it is off.
 	agent *Agent
+
+	// certs downloads full certificates for the detail view.
+	certs *certFetcher
 }
 
 type ctxKey struct{}
@@ -64,6 +67,7 @@ func newServer(cfg *Config, store *Store) (*Server, error) {
 		ch:      ch,
 		tmpl:    tmpl,
 		limiter: newLimiter(10, 15*time.Minute),
+		certs:   newCertFetcher(cfg.Certs, store),
 	}
 
 	if cfg.AI.Enabled {
@@ -105,6 +109,10 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /{$}", s.page("search.html"))
 	mux.Handle("GET /sql", s.page("sql.html"))
 	mux.Handle("GET /ask", s.auth(http.HandlerFunc(s.askPage)))
+	mux.Handle("GET /cert", s.auth(http.HandlerFunc(s.certPage)))
+	mux.Handle("GET /cert.pem", s.auth(http.HandlerFunc(s.certPEM)))
+	mux.Handle("GET /api/cert", s.api(s.apiCert))
+	mux.Handle("GET /api/cert/raw", s.api(s.apiCertRaw))
 	mux.Handle("GET /api/ask/config", s.api(s.apiAskConfig))
 	mux.Handle("POST /api/ask", s.auth(http.HandlerFunc(s.apiAsk)))
 	mux.Handle("POST /api/ask/feedback", s.api(s.apiAskFeedback))
@@ -214,6 +222,7 @@ var pageTitles = map[string]string{
 	"search.html": "Search",
 	"sql.html":    "SQL",
 	"ask.html":    "Ask",
+	"cert.html":   "Certificate",
 }
 
 func (s *Server) render(w http.ResponseWriter, name string, data map[string]any) {

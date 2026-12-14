@@ -546,3 +546,54 @@ body.center { min-height: 100vh; display: grid; place-items: center; background:
 @media (max-width: 720px) {
   .panels { grid-template-columns: 1fr; }
 }
+
+/* Certificate details ------------------------------------------------------- */
+
+.drawer-backdrop { position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, 0.3); }
+.drawer {
+  position: fixed;
+  z-index: 61;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(880px, 100vw);
+  overflow-y: auto;
+  background: var(--bg);
+  border-left: 1px solid var(--border-strong);
+  box-shadow: -8px 0 32px rgba(0, 0, 0, 0.18);
+  padding: 18px 22px 40px;
+  outline: none;
+}
+body.drawer-open { overflow: hidden; }
+.drawer-close { position: sticky; top: 0; float: right; z-index: 1; }
+
+.cert-head h3 { margin: 0 40px 8px 0; font: 600 17px var(--mono); overflow-wrap: anywhere; }
+.cert-head .badges { display: flex; gap: 6px; margin-bottom: 10px; }
+.cert-head .links { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; }
+.drawer h4, .cert-page h4 {
+  margin: 22px 0 8px;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 4px;
+}
+.drawer dl.kv, .cert-page dl.kv { font-size: 13px; }
+.drawer dl.kv dd, .cert-page dl.kv dd { font-family: var(--sans); font-size: 13px; word-break: normal; overflow-wrap: anywhere; }
+dl.kv dd .mono, dl.kv dd.names { font-family: var(--mono); font-size: 12px; }
+dl.kv dd .pre { white-space: pre-wrap; }
+dl.kv dd .vals span { display: block; }
+.badge.ok { color: var(--ok); border-color: var(--ok); }
+.badge.crit { color: var(--danger); border-color: var(--danger); }
+.ext { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px; margin-bottom: 8px; }
+.ext-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-bottom: 6px; }
+.ok-note, .warn-note { font-size: 13px; padding: 6px 10px; border-radius: var(--radius); border: 1px solid; }
+.ok-note { color: var(--ok); border-color: var(--ok); }
+.warn-note { color: var(--danger); border-color: var(--danger); }
+.loading::after { content: " ⏳"; }
+details.pem { margin-top: 14px; }
+details.pem summary { cursor: pointer; font-size: 13px; }
+.cert-page { max-width: 960px; }
+.panel-table tr.row { cursor: pointer; }
+.panel-table tr.row:hover td { background: var(--bg-hover); }
