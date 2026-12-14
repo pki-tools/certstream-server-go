@@ -258,14 +258,37 @@ func (c *Client) Insert(ctx context.Context, query string, body []byte) error {
 // longer query than the URL does.
 func (c *Client) Query(ctx context.Context, query string, body []byte) ([]byte, error) {
 	params := url.Values{}
+	if body != nil {
+		params.Set("query", query)
+	} else {
+		body = []byte(query)
+	}
+
+	resp, err := c.send(ctx, params, body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	return io.ReadAll(resp.Body)
+}
+
+// Open runs query, adding params (settings, and param_ values for query
+// parameters) to the client's Settings, and returns the response for the
+// caller to read as it arrives and close. Closing it early cancels a
+// read-only query when cancel_http_readonly_queries_on_client_close is set.
+func (c *Client) Open(ctx context.Context, query string, params url.Values) (*http.Response, error) {
+	return c.send(ctx, params, []byte(query))
+}
+
+func (c *Client) send(ctx context.Context, extra url.Values, body []byte) (*http.Response, error) {
+	params := url.Values{}
 	for k, v := range c.Settings {
 		params[k] = v
 	}
 
-	if body == nil {
-		body = []byte(query)
-	} else {
-		params.Set("query", query)
+	for k, v := range extra {
+		params[k] = v
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL+"?"+params.Encode(), bytes.NewReader(body))
@@ -288,12 +311,13 @@ func (c *Client) Query(ctx context.Context, query string, body []byte) ([]byte, 
 
 		return nil, err
 	}
-	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+
 		return nil, errors.New(resp.Status + ": " + strings.TrimSpace(string(msg)))
 	}
 
-	return io.ReadAll(resp.Body)
+	return resp, nil
 }

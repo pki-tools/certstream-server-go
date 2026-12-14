@@ -1,0 +1,59 @@
+{{define "head"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="same-origin">
+<title>{{.Title}} · certstream</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+{{end}}
+
+{{define "nav"}}
+<header class="top">
+  <a class="brand" href="/"><span class="mark" aria-hidden="true"></span>certstream</a>
+  <nav>
+    <a href="/" {{if eq .Path "/"}}aria-current="page"{{end}}>Search</a>
+    <a href="/sql" {{if eq .Path "/sql"}}aria-current="page"{{end}}>SQL</a>
+  </nav>
+  <div class="who">
+    <span>{{.User}}</span>
+    <form method="post" action="/logout"><button class="link" type="submit">Sign out</button></form>
+  </div>
+</header>
+{{end}}
+
+{{define "results"}}
+<section id="results" class="results" hidden>
+  <div class="bar">
+    <div class="status" id="status" aria-live="polite"></div>
+    <div class="tools">
+      <input type="search" id="filter" placeholder="Filter results" aria-label="Filter results" autocomplete="off" spellcheck="false">
+      <details class="menu" id="colmenu"><summary>Columns</summary><div class="menu-body" id="collist"></div></details>
+      <button type="button" class="tool" id="btn-summary" aria-pressed="false">Summary</button>
+      <button type="button" class="tool" id="btn-pivot" aria-pressed="false">Pivot</button>
+      <details class="menu right"><summary>Export</summary>
+        <div class="menu-body">
+          <button type="button" class="link" data-export="csv">CSV</button>
+          <button type="button" class="link" data-export="xlsx">Excel (XLSX)</button>
+          <p class="hint" id="export-hint"></p>
+        </div>
+      </details>
+    </div>
+  </div>
+  <div class="panel" id="summary" hidden>
+    <div class="panel-head"><label>Count by <select id="sum-dim"></select></label><span class="hint">Click a bar to filter on it.</span></div>
+    <div id="sum-body"></div>
+  </div>
+  <div class="panel" id="pivot" hidden>
+    <div class="panel-head"><label>Rows <select id="piv-row"></select></label><label>Columns <select id="piv-col"></select></label><span class="hint">Click a cell to filter on it.</span></div>
+    <div id="piv-body" class="scroll-x"></div>
+  </div>
+  <div class="error" id="error" hidden></div>
+  <div class="table-wrap" id="wrap">
+    <table class="data" id="table"><thead></thead><tbody></tbody></table>
+    <div class="more" id="more"><button type="button" class="tool" id="btn-more" hidden>Load more</button></div>
+  </div>
+</section>
+{{end}}

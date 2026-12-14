@@ -86,6 +86,20 @@ builds:
         goarch: arm64
       - goos: windows
         goarch: 386
+  # Web UI for the ClickHouse schema.
+  - id: certstream-web
+    main: ./cmd/certstream-web
+    binary: certstream-web
+    ldflags: -s -w -X main.version={{.Version}}
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
   # Standalone Parquet backfill tool for the ClickHouse schema.
   - id: certstream-backfill
     main: ./cmd/certstream-backfill
@@ -198,6 +212,16 @@ archives:
       {{- .Version}}_
       {{- if eq .Os "darwin" }}macOS{{- else }}{{ .Os }}{{ end }}_
       {{- if eq .Arch "386" }}i386{{- else }}{{ .Arch }}{{ end }}
+
+  - id: web
+    builds:
+      - certstream-web
+    format: binary
+    name_template: >-
+      {{- "certstream-web_" }}
+      {{- .Version}}_
+      {{- if eq .Os "darwin" }}macOS{{- else }}{{ .Os }}{{ end }}_
+      {{- .Arch }}
 
   - id: backfill
     builds:

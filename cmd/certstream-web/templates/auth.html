@@ -1,0 +1,14 @@
+{{define "auth.html"}}{{template "head" .}}
+<body class="center">
+<main class="card">
+  <a class="brand big" href="/"><span class="mark" aria-hidden="true"></span>certstream</a>
+  <h1>Sign in</h1>
+  <p>Continue as <strong>{{.Email}}</strong>?</p>
+  <form method="post" action="/auth">
+    <input type="hidden" name="t" value="{{.Token}}">
+    <button type="submit" class="primary">Sign in</button>
+  </form>
+</main>
+</body>
+</html>
+{{end}}

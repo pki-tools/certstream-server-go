@@ -970,6 +970,41 @@ To remove the backfill later, see section 7e of `ct_db_schema.sql`. Importing mo
 
 ---
 
+### certstream-web
+
+`certstream-web` is a small web UI for the certificates in ClickHouse: a standalone binary with its own YAML config ([`cmd/certstream-web/certstream-web.example.yaml`](cmd/certstream-web/certstream-web.example.yaml)) holding the ClickHouse address and credentials, the outgoing mail server and some limits. The pages are plain HTML and CSS with a little vanilla JavaScript, all built into the binary; nothing is loaded from other sites.
+
+- **Search** by FQDN, registrable domain, organisation or CA, with *Include all subdomains* (registrable domains) and *Include expired*. FQDN searches include wildcard certificates that cover the name. Organisation searches match any name containing the text; put it in quotes to match one name exactly. Searches use the lookup tables, so a name or domain is found in milliseconds however large `certs` is.
+- **Results** load 200 rows at a time as you scroll. Sorting, the filter box, the summary chart and the pivot table all run in ClickHouse over the whole result, not just the loaded rows. The filter takes words (all must appear in the names, organisation, issuer, serial or fingerprint) and `field:value` terms such as `ca_owner:DigiCert` or `-validation_type:dv`; clicking a bar or a pivot cell adds one. Click a row for every field, with links to search its names, domains, organisation and issuer, and to crt.sh.
+- **Export** the whole result (up to `limits.export_rows`, 1,000,000 by default) as CSV or XLSX, with the filter and sort applied. The XLSX has real dates and numbers, a frozen header and filters.
+- **SQL** runs any read-only query, with highlighting and completion of tables, columns (including table aliases), functions and keywords (Tab or Enter accepts, Ctrl+Space asks, Ctrl+Enter runs, and with text selected only the selection runs). Results use the same table, summary, pivot and export; sorting, filtering, the chart and the pivot work on the rows returned (up to `limits.sql_rows`), and exporting runs the query again for up to `limits.export_rows`. Queries are kept in a history in the browser and in the page address, so a link reruns one.
+
+Every query is sent with `readonly=1`, the configured `max_execution_time` and `max_memory_usage`, and is cancelled if the browser goes away. `readonly=1` stops a query changing data or settings, so a query cannot raise those limits; it also means a `SETTINGS` clause is refused. A ClickHouse user that can only read the database is still the safest:
+
+```sql
+CREATE USER web IDENTIFIED BY '...' SETTINGS readonly = 1;
+GRANT SELECT ON ctlogs.* TO web;
+```
+
+Each query carries `log_comment = 'certstream-web <email>'`, so `system.query_log` shows who ran it, and the SQL page logs each query with the user's address.
+
+#### Users and sign-in
+
+There is no registration. An administrator invites people from the command line, which emails them a sign-in link valid for three days:
+
+```
+certstream-web -config certstream-web.yaml invite alice@example.com   # add, or re-enable, and email a link
+certstream-web -config certstream-web.yaml invite -no-email bob@example.com  # print the link instead
+certstream-web -config certstream-web.yaml revoke alice@example.com   # remove access and end sessions
+certstream-web -config certstream-web.yaml users                      # list users
+```
+
+After that, people sign in by entering their address at `/login` and following the emailed link (valid 15 minutes, usable once). The link opens a page with a *Sign in* button rather than signing in straight away, because mail security scanners open links and would otherwise use them up. A sign-in lasts `session_days` (90 by default). The login form answers the same whether or not the address is invited, sends at most five links an hour to an address, and limits each client address to ten attempts in 15 minutes.
+
+Without `smtp.host`, links are written to the log instead of emailed, which is enough to get started. Users, links and sessions are kept in `certstream-web.db` in `data_dir` (SQLite); links and session cookies are stored only as hashes. Run `invite` as the same system user as the server, so both can use that file.
+
+Put the server behind a reverse proxy that terminates TLS, set `public_url` to the https address (the session cookie is then `Secure`) and `behind_proxy: true` so rate limits see client addresses. [`cmd/certstream-web/certstream-web.service`](cmd/certstream-web/certstream-web.service) runs it under systemd.
+
 ## Network requirements
 
 ### Outbound

@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A tiled log's checkpoint retries (on connection failures, timeouts, 429 and 5xx) are now logged, with the reason and the wait, instead of passing silently for up to several minutes; `--create-index-file` gives up on a tiled log after 60 seconds
 - A request a CT log refuses (401, 403, 407 or 451) is now logged and shown on the errors page with the start of the response body and whether it went through an egress proxy, at most once per log every five minutes, so the cause can be told apart
 - `certstream-clickhouse`, a standalone loader that inserts the stream into the ClickHouse schema in `ct_db_schema.sql`, built and published with each release
+- `certstream-web`, a web UI for the certificates in ClickHouse: search by FQDN, registrable domain, organisation or CA; sortable, filterable results with summary charts, pivot tables and CSV/XLSX export over the whole result; a read-only SQL page with completion; invitation-only sign-in by emailed link. Built and published with each release
 - `certstream-backfill`, which imports certificate data exported from BigQuery as Parquet (from Google Cloud Storage or local files) into the same ClickHouse table, built and published with each release
 ### Changed
 ### Removed

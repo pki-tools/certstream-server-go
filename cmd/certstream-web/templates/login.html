@@ -1,0 +1,22 @@
+{{define "login.html"}}{{template "head" .}}
+<body class="center">
+<main class="card">
+  <a class="brand big" href="/"><span class="mark" aria-hidden="true"></span>certstream</a>
+  {{if .Sent}}
+    <h1>Check your email</h1>
+    <p>If that address has access, a sign-in link is on its way. It works once and expires in 15 minutes.</p>
+    <p class="muted"><a href="/login">Use a different address</a></p>
+  {{else}}
+    <h1>Sign in</h1>
+    {{with .Error}}<p class="error">{{.}}</p>{{end}}
+    <form method="post" action="/login">
+      <label for="email">Email address</label>
+      <input type="email" id="email" name="email" required autofocus autocomplete="email">
+      <button type="submit" class="primary">Email me a sign-in link</button>
+    </form>
+    <p class="muted">Access is by invitation only.</p>
+  {{end}}
+</main>
+</body>
+</html>
+{{end}}

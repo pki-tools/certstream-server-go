@@ -1,0 +1,23 @@
+{{define "sql.html"}}{{template "head" .}}
+<body>
+{{template "nav" .}}
+<main class="page">
+  <form class="sql" id="sql-form">
+    <div class="editor" id="editor">
+      <pre class="hl" aria-hidden="true"><code id="hl"></code></pre>
+      <textarea id="sql" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="SQL query" placeholder="SELECT ..."></textarea>
+      <ul class="complete" id="complete" role="listbox" hidden></ul>
+    </div>
+    <div class="sql-bar">
+      <button type="submit" class="primary" id="run">Run</button>
+      <span class="hint">Ctrl+Enter runs · Tab completes · read-only</span>
+      <details class="menu right" id="history"><summary>History</summary><div class="menu-body" id="history-list"></div></details>
+    </div>
+  </form>
+  {{template "results" .}}
+</main>
+<script src="/static/table.js"></script>
+<script src="/static/sql.js"></script>
+</body>
+</html>
+{{end}}

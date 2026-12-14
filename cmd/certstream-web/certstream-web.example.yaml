@@ -1,0 +1,55 @@
+# certstream-web configuration. Run with:
+#   certstream-web -config /etc/certstream-web.yaml
+# and add users with:
+#   certstream-web -config /etc/certstream-web.yaml invite someone@example.com
+
+# Address to listen on. Put a reverse proxy that terminates TLS in front of
+# it, or listen on a private address only.
+listen: 127.0.0.1:8090
+
+# The address users reach the site at. Used in emailed sign-in links; with
+# https, the session cookie is only sent over https.
+public_url: https://certs.example.com
+
+# Set when a reverse proxy sets X-Forwarded-For and is the only way in, so
+# rate limits and logs use the real client address.
+behind_proxy: true
+
+# Holds certstream-web.db: users, sign-in links and sessions.
+data_dir: /var/lib/certstream-web
+
+# How long a sign-in lasts.
+session_days: 90
+
+clickhouse:
+  url: http://127.0.0.1:8123
+  # A user that can only read the certificate tables is safest, e.g.:
+  #   CREATE USER web IDENTIFIED BY '...' SETTINGS readonly = 1;
+  #   GRANT SELECT ON ctlogs.* TO web;
+  # certstream-web also sends readonly=1 with every query, so queries cannot
+  # change data or the limits below whatever the user's grants are.
+  user: web
+  password: ""
+  # password_file: /etc/certstream-web/clickhouse-password
+  database: ctlogs
+  # Longest a query may run (ClickHouse max_execution_time).
+  timeout: 60s
+  # Most memory a query may use, in bytes (max_memory_usage); 0 leaves
+  # ClickHouse's setting.
+  max_memory: 4000000000
+
+# Outgoing mail for sign-in links. Leave host empty to have links written
+# to the log instead.
+smtp:
+  host: smtp.example.com
+  port: 587
+  tls: starttls   # starttls, tls (implicit, usually port 465) or none
+  user: certs@example.com
+  password: ""
+  # password_file: /etc/certstream-web/smtp-password
+  from: "certstream <certs@example.com>"
+
+limits:
+  page_rows: 200       # rows the search table loads at a time
+  sql_rows: 50000      # rows a SQL query returns to the browser
+  export_rows: 1000000 # rows in a CSV or XLSX export

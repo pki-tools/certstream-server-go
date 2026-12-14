@@ -1,0 +1,28 @@
+{{define "search.html"}}{{template "head" .}}
+<body>
+{{template "nav" .}}
+<main class="page">
+  <form class="search" id="search-form" role="search">
+    <div class="search-row">
+      <select id="mode" name="mode" aria-label="Search by">
+        <option value="fqdn">FQDN</option>
+        <option value="domain">Reg-domain</option>
+        <option value="org">Organisation</option>
+        <option value="ca">CA</option>
+      </select>
+      <input type="search" id="q" name="q" placeholder="www.example.com" aria-label="Search" autocomplete="off" spellcheck="false" autofocus>
+      <button type="submit" class="primary">Search</button>
+    </div>
+    <div class="options">
+      <label id="opt-sub"><input type="checkbox" id="subdomains"> Include all subdomains</label>
+      <label><input type="checkbox" id="expired"> Include expired</label>
+      <span class="hint" id="mode-hint"></span>
+    </div>
+  </form>
+  {{template "results" .}}
+</main>
+<script src="/static/table.js"></script>
+<script src="/static/search.js"></script>
+</body>
+</html>
+{{end}}

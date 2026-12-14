@@ -1,0 +1,62 @@
+# systemd unit for certstream-web (tested on Debian 13).
+#
+# Install:
+#   install -m 0755 certstream-web /usr/local/bin/
+#   useradd --system --home-dir /var/lib/certstream-web --shell /usr/sbin/nologin certstream-web
+#   install -d -m 0750 -g certstream-web /etc/certstream-web
+#   install -m 0640 -g certstream-web certstream-web.example.yaml /etc/certstream-web/certstream-web.yaml
+#   # edit /etc/certstream-web/certstream-web.yaml (data_dir: /var/lib/certstream-web)
+#   cp certstream-web.service /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now certstream-web
+#
+# Invite a user (as the service user, so the account database stays its own):
+#   sudo -u certstream-web certstream-web -config /etc/certstream-web/certstream-web.yaml invite someone@example.com
+#
+# Logs:   journalctl -u certstream-web -f
+
+[Unit]
+Description=certstream web UI for ClickHouse
+Documentation=https://github.com/pki-tools/certstream-server-go
+Wants=network-online.target
+After=network-online.target clickhouse-server.service
+
+[Service]
+Type=simple
+User=certstream-web
+Group=certstream-web
+# Creates /var/lib/certstream-web, owned by the service user, for the
+# account database.
+StateDirectory=certstream-web
+StateDirectoryMode=0750
+ExecStart=/usr/local/bin/certstream-web -config /etc/certstream-web/certstream-web.yaml serve
+Restart=always
+RestartSec=5
+SyslogIdentifier=certstream-web
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
