@@ -597,3 +597,70 @@ details.pem summary { cursor: pointer; font-size: 13px; }
 .cert-page { max-width: 960px; }
 .panel-table tr.row { cursor: pointer; }
 .panel-table tr.row:hover td { background: var(--bg-hover); }
+
+/* Compact results ----------------------------------------------------------- */
+
+td .days { color: var(--muted); }
+td.expired .days { color: inherit; }
+
+/* Phones ---------------------------------------------------------------------- */
+
+@media (max-width: 640px) {
+  .page { padding: 12px; }
+  .top { padding: 8px 12px; gap: 8px 14px; }
+  .top nav a { padding: 4px 8px; }
+  .options { gap: 6px 14px; }
+  .options .hint { flex-basis: 100%; }
+  .bar { gap: 8px; }
+  .tools { width: 100%; }
+  .tools input[type=search] { flex: 1 1 100%; }
+  .menu-body { max-width: calc(100vw - 32px); }
+  .panel { padding: 10px; }
+
+  /* The page scrolls, not the results table, so there is one scroll on a
+     phone. Dashboard tables keep a height limit. */
+  #wrap { max-height: none; }
+  .panel-table { max-height: 60vh; }
+
+  /* Search results as cards: the names on top, the rest in two columns. */
+  table.data.cards thead { display: none; }
+  table.data.cards, table.data.cards tbody { display: block; }
+  table.data.cards tr.row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 4px 12px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  table.data.cards tr.row td {
+    display: block;
+    padding: 0;
+    border: 0;
+    max-width: none;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: left;
+    background: none;
+  }
+  table.data.cards tr.row td::before {
+    content: attr(data-label);
+    display: block;
+    color: var(--muted);
+    font: 11px var(--sans);
+  }
+  table.data.cards tr.row td:empty { display: none; }
+  table.data.cards tr.row td.c-sans { grid-column: 1 / -1; order: -1; font-size: 13px; font-weight: 600; word-break: break-all; }
+  table.data.cards tr.row td.c-sans::before { display: none; }
+  table.data.cards tr.row:hover td { background: none; }
+
+  .sql-bar { flex-wrap: wrap; }
+  #history-list { min-width: 0; width: calc(100vw - 32px); }
+  #history-list button { max-width: 100%; }
+  .ask-bar select { flex: 1; min-width: 0; }
+  .ask-bar #quota { flex-basis: 100%; }
+  .dash-foot, .followup { flex-direction: column; align-items: stretch; }
+  .drawer { padding: 14px 14px 32px; }
+  dl.kv { grid-template-columns: minmax(90px, max-content) minmax(0, 1fr); gap: 4px 12px; }
+  dl.kv dd.names { columns: 1; }
+  .stat-value { font-size: 28px; }
+}

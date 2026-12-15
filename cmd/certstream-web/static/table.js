@@ -154,12 +154,11 @@ function columnChart(items, onPick, width) {
     }
   });
 
-  const labels = n <= 1 ? [0] : [0, Math.floor((n - 1) / 2), n - 1];
-  for (const i of labels) {
+  for (const i of axisTicks(n, W)) {
     if (!items[i]) continue;
     const anchor = i === 0 ? 'start' : i === n - 1 ? 'end' : 'middle';
     const x = i === 0 ? left : i === n - 1 ? W : left + (i + 0.5) * step;
-    mk('text', { class: 'axis', x, y: H - 6, 'text-anchor': anchor }, items[i].value);
+    mk('text', { class: 'axis', x, y: H - 6, 'text-anchor': anchor }, axisLabel(items[i].value));
   }
   svg.setAttribute('aria-label', `Column chart of ${n} periods`);
   return svg;
@@ -250,12 +249,11 @@ function seriesChart(xs, series, kind, width) {
     hit.addEventListener('mouseleave', () => { tip.hide(); guide.setAttribute('visibility', 'hidden'); });
   });
 
-  const labels = n <= 1 ? [0] : [0, Math.floor((n - 1) / 2), n - 1];
-  for (const j of labels) {
+  for (const j of axisTicks(n, W)) {
     if (xs[j] == null) continue;
     const anchor = j === 0 ? 'start' : j === n - 1 ? 'end' : 'middle';
     const x = j === 0 ? left : j === n - 1 ? W : cx(j);
-    mk('text', { class: 'axis', x, y: H - 6, 'text-anchor': anchor }, xs[j]);
+    mk('text', { class: 'axis', x, y: H - 6, 'text-anchor': anchor }, axisLabel(xs[j]));
   }
 
   const wrap = h('div', {}, svg);
@@ -291,6 +289,19 @@ function longToSeries(rows, xi, si, vi) {
     series[i].values[j] = (series[i].values[j] || 0) + (Number(r[vi]) || 0);
   }
   return { xs, series };
+}
+
+// axisTicks picks which x labels to draw: first, middle and last, or on a
+// narrow chart only first and last, so they do not overlap.
+function axisTicks(n, width) {
+  if (n <= 1) return [0];
+  return width < 560 ? [0, n - 1] : [0, Math.floor((n - 1) / 2), n - 1];
+}
+
+// axisLabel shortens "2026-11-12 16:00:00" to "11-12 16:00".
+function axisLabel(v) {
+  const s = String(v);
+  return /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(s) ? s.slice(5, 16) : s;
 }
 
 function niceMax(v) {
@@ -398,7 +409,10 @@ class ResultsView {
     this.moreBtn.addEventListener('click', () => this.loadMore());
     new IntersectionObserver((entries) => {
       if (entries.some((e) => e.isIntersecting)) this.loadMore();
-    }, { root: $('#wrap'), rootMargin: '600px' }).observe($('#more'));
+    // The viewport is the root: on a phone the page scrolls rather than the
+    // table, and the table's own scrolling still clips what counts as seen.
+    }, { rootMargin: '600px' }).observe($('#more'));
+    if (opts.cards) $('#table').classList.add('cards');
 
     this.panelToggle('#btn-summary', '#summary', () => this.refreshSummary());
     this.panelToggle('#btn-pivot', '#pivot', () => this.refreshPivot());
@@ -533,7 +547,8 @@ class ResultsView {
   }
 
   visible() {
-    return this.meta.map((m, i) => i).filter((i) => !this.hidden.has(this.meta[i].name));
+    const omit = new Set(this.opts.omit || []);
+    return this.meta.map((m, i) => i).filter((i) => !this.hidden.has(this.meta[i].name) && !omit.has(this.meta[i].name));
   }
 
   loadHidden() {
@@ -562,7 +577,8 @@ class ResultsView {
     this.thead.replaceChildren(tr);
 
     const list = $('#collist');
-    list.replaceChildren(...this.meta.map((m) => h('label', {},
+    const omit = new Set(this.opts.omit || []);
+    list.replaceChildren(...this.meta.filter((m) => !omit.has(m.name)).map((m) => h('label', {},
       h('input', {
         type: 'checkbox', checked: !this.hidden.has(m.name),
         onchange: (e) => {
@@ -607,8 +623,9 @@ class ResultsView {
 
   cell(v, row, m) {
     const r = (this.opts.renderers || {})[m.name];
-    const td = h('td');
-    if (isNumType(m.type)) td.className = 'num';
+    // data-label and the column class let narrow screens show rows as cards.
+    const td = h('td', { 'data-label': this.label(m.name), class: `c-${m.name}` });
+    if (isNumType(m.type)) td.classList.add('num');
     if (v == null) { td.className += ' empty'; td.textContent = 'NULL'; return td; }
     if (r) {
       const out = r(v, row, this.meta, td);

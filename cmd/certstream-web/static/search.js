@@ -16,29 +16,47 @@ const LABELS = {
   serial: 'Serial', fingerprint: 'SHA-256', ct_log_url: 'CT log', ct_log_index: 'Log index',
 };
 
-const HIDDEN = ['subject_c', 'subject_st', 'extra', 'cert_type', 'key_type', 'key_size', 'sig_alg', 'is_ca',
-  'domains', 'fingerprint', 'ct_log_url', 'ct_log_index'];
+const HIDDEN = ['san_count', 'subject_c', 'subject_st', 'extra', 'cert_type', 'key_type', 'key_size', 'sig_alg', 'is_ca',
+  'domains', 'serial', 'fingerprint', 'ct_log_url', 'ct_log_index'];
 
-const isExpired = (s) => Date.parse(`${s.replace(' ', 'T')}Z`) < Date.now();
+// The common name is shown in the Names column, not on its own.
+const OMIT = ['subject_cn'];
+
+const DAY = 86400000;
+const parseUTC = (s) => Date.parse(`${s.replace(' ', 'T')}Z`);
+
+// daysLeft is whole days until expiry; an expired certificate always shows
+// a negative number.
+function daysLeft(s) {
+  const d = (parseUTC(s) - Date.now()) / DAY;
+  return d >= 0 ? Math.floor(d) : Math.min(-1, Math.ceil(d));
+}
 
 function nameList(s) {
   return s ? s.split(', ') : [];
 }
 
 const renderers = {
-  not_before: (v, row, meta, td) => { td.classList.add('mono'); return v; },
+  // Dates show the day; the time is in the tooltip.
+  not_before: (v, row, meta, td) => { td.classList.add('mono'); td.title = `${v} UTC`; return v.slice(0, 10); },
   not_after: (v, row, meta, td) => {
+    const days = daysLeft(v);
     td.classList.add('mono');
-    if (isExpired(v)) { td.classList.add('expired'); td.title = 'Expired'; }
-    return v;
+    const n = Math.abs(days), unit = n === 1 ? 'day' : 'days';
+    td.title = `${v} UTC (${days < 0 ? `expired ${n} ${unit} ago` : `${n} ${unit} left`})`;
+    if (days < 0) td.classList.add('expired');
+    return h('span', {}, v.slice(0, 10), h('span', { class: 'days' }, ` (${days})`));
   },
-  subject_cn: (v, row, meta, td) => { td.classList.add('mono'); td.title = v; return v; },
+  // Names: the common name, or the first name if there is none, then how
+  // many more; all of them in the tooltip and the details panel.
   sans: (v, row, meta, td) => {
     const names = nameList(v);
+    const cn = row[meta.findIndex((m) => m.name === 'subject_cn')] || '';
+    const first = cn || names[0] || '';
+    const rest = names.filter((n) => n !== first).length;
     td.classList.add('mono');
-    td.title = names.length > 1 ? names.slice(0, 100).join('\n') + (names.length > 100 ? '\n…' : '') : v;
-    const shown = names.slice(0, 2).join(', ');
-    return names.length > 2 ? h('span', {}, shown, h('span', { class: 'more-n' }, `+${names.length - 2}`)) : shown;
+    td.title = names.length ? names.slice(0, 100).join('\n') + (names.length > 100 ? `\n… ${names.length - 100} more` : '') : first;
+    return rest ? h('span', {}, first, h('span', { class: 'more-n' }, `+${rest}`)) : first;
   },
   validation_type: (v) => h('span', { class: `badge ${v}` }, v),
   serial: (v, row, meta, td) => { td.classList.add('mono'); td.title = v; return v; },
@@ -86,7 +104,7 @@ class RemoteSource {
 (async function main() {
   const form = $('#search-form');
   const mode = $('#mode'), q = $('#q'), sub = $('#subdomains'), exp = $('#expired');
-  const view = new ResultsView({ noun: 'certificates', storageKey: 'cw.cols.search', defaultHidden: HIDDEN, renderers, labels: LABELS });
+  const view = new ResultsView({ noun: 'certificates', storageKey: 'cw.cols.search.v2', defaultHidden: HIDDEN, omit: OMIT, renderers, labels: LABELS, cards: true });
 
   let cfg;
   try { cfg = await api('/api/config'); } catch (e) { view.root.hidden = false; view.setError(e); return; }
@@ -103,7 +121,7 @@ class RemoteSource {
 
   const fromURL = () => {
     const p = new URLSearchParams(location.search);
-    if (HINTS[p.get('mode')]) mode.value = p.get('mode');
+    mode.value = HINTS[p.get('mode')] ? p.get('mode') : 'domain';
     q.value = p.get('q') || '';
     sub.checked = p.get('sub') === '1';
     exp.checked = p.get('exp') === '1';
@@ -126,7 +144,9 @@ class RemoteSource {
     if (`?${p}` !== location.search) history.pushState(null, '', `/?${p}`);
     run();
   });
-  for (const el of [sub, exp]) el.addEventListener('change', () => { if (q.value.trim()) form.requestSubmit(); });
+  // Only the Search button starts a search: not Enter, and not changing an
+  // option.
+  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') e.preventDefault(); });
   window.addEventListener('popstate', () => { if (fromURL()) run(); });
 
   if (fromURL()) run();

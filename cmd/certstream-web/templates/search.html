@@ -5,12 +5,12 @@
   <form class="search" id="search-form" role="search">
     <div class="search-row">
       <select id="mode" name="mode" aria-label="Search by">
+        <option value="domain" selected>Domain</option>
         <option value="fqdn">FQDN</option>
-        <option value="domain">Reg-domain</option>
         <option value="org">Organisation</option>
         <option value="ca">CA</option>
       </select>
-      <input type="search" id="q" name="q" placeholder="www.example.com" aria-label="Search" autocomplete="off" spellcheck="false" autofocus>
+      <input type="search" id="q" name="q" placeholder="example.com" aria-label="Search" autocomplete="off" spellcheck="false" autofocus>
       <button type="submit" class="primary">Search</button>
     </div>
     <div class="options">
