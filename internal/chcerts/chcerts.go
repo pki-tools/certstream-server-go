@@ -1,6 +1,7 @@
 // Package chcerts writes certificate rows to the ctlogs.certs ClickHouse
 // table (ct_db_schema.sql). It holds the column list and binary row format
-// shared by certstream-clickhouse and certstream-backfill, and a small
+// shared by certstream-clickhouse, certstream-backfill and
+// certstream-tiled-backfill, the duplicate filter and ignore rules, and a small
 // client for ClickHouse's HTTP interface.
 package chcerts
 

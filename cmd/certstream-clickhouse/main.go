@@ -13,14 +13,12 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -64,8 +62,8 @@ func main() {
 	batchSize := flag.Int("batch", 5000, "rows per insert")
 	flushEvery := flag.Duration("flush", 5*time.Second, "insert a partial batch after this long")
 	retryFor := flag.Duration("retry-for", 2*time.Minute, "keep retrying a failed insert for this long before dropping the batch")
-	ignore := newIgnoreRules()
-	flag.Var(ignore, "ignore", "ignore certificates where `field=value`; repeat for more rules, none for no rules (fields: issuer_cn, ca_owner, subject_cn, subject_o, ct_log_url, reg_domain)")
+	ignore := chcerts.NewIgnoreRules()
+	flag.Var(ignore, "ignore", chcerts.IgnoreFlagUsage)
 	dedupSize := flag.Int("dedup", 2000000, "remember this many recent serial numbers and drop repeated certificates; 0 to disable")
 	listen := flag.String("listen", "127.0.0.1:9180", "address for the status page and /metrics; empty to disable")
 	showVersion := flag.Bool("version", false, "print the version and exit")
@@ -109,23 +107,22 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	for _, rule := range ignore.rules {
+	for _, rule := range ignore.Rules() {
 		log.Printf("ignoring certificates where %s", rule)
 
-		count := rule.count
 		metrics.NewGauge(`certstream_clickhouse_ignored_total{rule="`+promLabel(rule.String())+`"}`,
-			func() float64 { return float64(count.Load()) })
+			func() float64 { return float64(rule.Count()) })
 	}
 
 	stats.ignore = ignore
 
 	rows := make(chan row, *batchSize*4)
 	done := make(chan struct{})
-	dd := newDedup(*dedupSize)
+	dd := chcerts.NewDedup(*dedupSize)
 
 	stats.queueLen = func() int { return len(rows) }
 	stats.queueCap = func() int { return cap(rows) }
-	stats.dedupSize = dd.size
+	stats.dedupSize = dd.Size
 
 	if *listen != "" {
 		go serveStatus(*listen, *wsURL, *table, *batchSize)
@@ -149,7 +146,7 @@ func main() {
 
 // readLoop reads from the websocket until ctx is cancelled, reconnecting
 // with a growing delay whenever the connection drops.
-func readLoop(ctx context.Context, wsURL string, rows chan<- row, ignore *ignoreRules, dd *dedup) {
+func readLoop(ctx context.Context, wsURL string, rows chan<- row, ignore *chcerts.IgnoreRules, dd *chcerts.Dedup) {
 	backoff := time.Second
 
 	for ctx.Err() == nil {
@@ -181,7 +178,7 @@ func readLoop(ctx context.Context, wsURL string, rows chan<- row, ignore *ignore
 	}
 }
 
-func readConnection(ctx context.Context, wsURL string, rows chan<- row, ignore *ignoreRules, dd *dedup) error {
+func readConnection(ctx context.Context, wsURL string, rows chan<- row, ignore *chcerts.IgnoreRules, dd *chcerts.Dedup) error {
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
 		return err
@@ -229,12 +226,13 @@ func readConnection(ctx context.Context, wsURL string, rows chan<- row, ignore *
 
 		// Before the duplicate filter, so ignored certificates do not take
 		// up its memory.
-		if ignore.match(&r) {
+		if ignore.Match(&r.Row) {
 			stats.ignored.Add(1)
 			continue
 		}
 
-		if dd.seen(&r) {
+		var dup bool
+		if r.key, dup = dd.Seen(r.SerialNumber); dup {
 			stats.duplicates.Add(1)
 			continue
 		}
@@ -250,119 +248,13 @@ func readConnection(ctx context.Context, wsURL string, rows chan<- row, ignore *
 // toRow maps a certstream entry onto the table's columns. It returns false
 // for entries the table would reject.
 func toRow(d *models.Data) (row, bool) {
-	c := &d.LeafCert
+	r, ok := chcerts.FromData(d)
 
-	fingerprint, err := hex.DecodeString(strings.ReplaceAll(c.SHA256, ":", ""))
-	if err != nil || len(fingerprint) != 32 {
-		return row{}, false // also catches the domains-only stream, which has no certificate fields
-	}
-
-	// Hex of the serial's magnitude; a negative serial (invalid, but it
-	// happens) arrives malformed and is skipped.
-	serial, err := hex.DecodeString(c.SerialNumber)
-	if err != nil || len(serial) == 0 {
-		return row{}, false
-	}
-
-	if c.NotBefore < 0 || c.NotBefore > chcerts.MaxDateTime || c.NotAfter < 0 || c.NotAfter > chcerts.MaxDateTime {
-		return row{}, false
-	}
-
-	var issuerKI []byte
-	if aki := c.Extensions.AuthorityKeyIdentifier; aki != nil {
-		issuerKI, _ = hex.DecodeString(*aki) // left empty if malformed
-	}
-
-	keyType, keySize := splitKeyType(c.KeyType)
-
-	r := row{Row: chcerts.Row{
-		Fingerprint:   fingerprint,
-		SerialNumber:  serial,
-		CTLogURL:      d.Source.URL,
-		CTLogIndex:    d.CertIndex,
-		IssuerKI:      issuerKI,
-		IssuerCN:      str(c.Issuer.CN),
-		CAOwner:       c.CAOwner,
-		NotBefore:     c.NotBefore,
-		NotAfter:      c.NotAfter,
-		SubjectC:      str(c.Subject.C),
-		SubjectCN:     str(c.Subject.CN),
-		SubjectO:      str(c.Subject.O),
-		SubjectST:     str(c.Subject.ST),
-		SubjectExtra:  subjectExtra(&c.Subject),
-		KeyType:       keyType,
-		KeySize:       keySize,
-		SigAlg:        c.SignatureAlgorithm,
-		SANIdentities: c.AllDomains,
-		RegDomains:    c.AllRegDomains,
-		SANCount:      chcerts.Clamp16(c.CertTypeExt.SANCount),
-		WildcardSANs:  chcerts.Clamp16(c.CertTypeExt.WildcardSANCount),
-		Validation:    chcerts.ValidationType(c.ValidationType),
-		CertType:      c.CertType,
-		IsCA:          c.IsCA,
-	}, Seen: d.Seen}
-
-	return r, true
-}
-
-// subjectExtra collects the subject attributes that have no column of their
-// own. Locality and organizational unit come from the subject fields; street
-// address, postal code and serial number are only in "aggregated".
-func subjectExtra(s *models.Subject) map[string]string {
-	extra := map[string]string{}
-
-	if v := str(s.L); v != "" {
-		extra["L"] = v
-	}
-
-	if v := str(s.OU); v != "" {
-		extra["OU"] = v
-	}
-
-	if s.Aggregated != nil {
-		var agg struct {
-			StreetAddress string `json:"street_address"`
-			PostalCode    string `json:"postal_code"`
-			SerialNumber  string `json:"serial_number"`
-		}
-
-		if json.Unmarshal([]byte(*s.Aggregated), &agg) == nil {
-			if agg.StreetAddress != "" {
-				extra["street"] = agg.StreetAddress
-			}
-
-			if agg.PostalCode != "" {
-				extra["postalCode"] = agg.PostalCode
-			}
-
-			if agg.SerialNumber != "" {
-				extra["serialNumber"] = agg.SerialNumber
-			}
-		}
-	}
-
-	return extra
-}
-
-// splitKeyType splits certstream's key type, e.g. "RSA2048" or "ECDSA256",
-// into the algorithm and the size. The size is 0 when certstream gives none,
-// as for "Unknown".
-func splitKeyType(s string) (string, int) {
-	i := len(s)
-	for i > 0 && s[i-1] >= '0' && s[i-1] <= '9' {
-		i--
-	}
-
-	size, err := strconv.Atoi(s[i:])
-	if err != nil || i == 0 {
-		return s, 0
-	}
-
-	return s[:i], chcerts.Clamp16(size)
+	return row{Row: r, Seen: d.Seen}, ok
 }
 
 // insertLoop batches rows and inserts them until rows is closed.
-func insertLoop(ctx context.Context, ch *chcerts.Client, query string, rows <-chan row, batchSize int, flushEvery time.Duration, dd *dedup) {
+func insertLoop(ctx context.Context, ch *chcerts.Client, query string, rows <-chan row, batchSize int, flushEvery time.Duration, dd *chcerts.Dedup) {
 	hdr := chcerts.Header()
 	buf := append([]byte(nil), hdr...)
 	n := 0
@@ -386,7 +278,7 @@ func insertLoop(ctx context.Context, ch *chcerts.Client, query string, rows <-ch
 		if err != nil {
 			log.Printf("insert of %d rows failed, dropping them: %v", n, err)
 			stats.failed.Add(int64(n))
-			dd.forget(keys) // so another copy of these certificates is not dropped as a repeat
+			dd.Forget(keys) // so another copy of these certificates is not dropped as a repeat
 		} else {
 			insertDuration.Update(took.Seconds())
 			stats.inserted.Add(int64(n))
@@ -425,12 +317,4 @@ func insertLoop(ctx context.Context, ch *chcerts.Client, query string, rows <-ch
 			flush()
 		}
 	}
-}
-
-func str(s *string) string {
-	if s == nil {
-		return ""
-	}
-
-	return *s
 }

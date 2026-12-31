@@ -970,6 +970,59 @@ To remove the backfill later, see section 7e of `ct_db_schema.sql`. Importing mo
 
 ---
 
+### certstream-tiled-backfill
+
+`certstream-tiled-backfill` loads certificates from static CT (tiled) logs straight into the same ClickHouse table, for a chosen period or range of entries. Use it instead of running a second certstream server with `ct_index.json` positions and `certstream-clickhouse` reading its websocket. That arrangement drops certificates whenever the loader falls behind: the server discards whatever a slow websocket client cannot take (see [Buffer tuning](#buffer-tuning)), and a backfill is always behind.
+
+How it works:
+
+- It reads each log's data tiles itself, with the same static-CT client the server uses, and checks them against the log's signed checkpoint.
+- It parses entries with the server's own parser, so the rows match the stream's exactly. `ct_log_url` is the log's monitoring URL.
+- It inserts in large batches (100,000 rows by default) through the same row format and duplicate filter as `certstream-clickhouse`.
+- When ClickHouse is slower than reading, reading waits, so nothing is dropped.
+- Progress is saved to a state file after every successful insert. Running the same command again resumes where it stopped, after Ctrl-C, a crash or a failed insert.
+
+```
+certstream-tiled-backfill -list                       # tiled logs in Google's log list
+certstream-tiled-backfill -log sycamore2026h1 -from 2026-03-01 -to 2026-03-08 -dry-run
+certstream-tiled-backfill -log sycamore2026h1 -from 2026-03-01 -to 2026-03-08 -ch http://127.0.0.1:8123 -user loader -password-file /etc/certstream-clickhouse/clickhouse-password
+certstream-tiled-backfill -all-logs -from 2026-03-01 -to 2026-03-02            # every active tiled log
+certstream-tiled-backfill -log https://mon.example/log/ -key MFkw… -start 0 -end 5000000   # an unlisted log, by index
+```
+
+**Choosing what to load:**
+
+- **Logs:** `-log` takes a log's monitoring URL, or a unique part of its name or URL as `-list` shows it; repeat it for several logs. `-all-logs` takes every tiled log in Google's log list that is not retired or rejected. Keys come from the log list; a log that is not listed needs `-key`, its public key in base64 DER.
+- **Period:** `-from` and `-to` select entries by the time the log recorded them (their SCT timestamp, close to issuance; UTC unless a zone is given).
+  - The tool binary-searches the log's tiles for the matching index range, reading about 20 tiles per boundary.
+  - It reads `-slack` (1 hour) beyond each end, and then keeps only entries whose own timestamp is in the period. This allows for entries logged slightly out of order.
+  - Certificates expiring in different periods are in different log shards, so a period of issuance usually needs several shards, or `-all-logs`.
+- **Index range:** `-start` and `-end` select an exact range of entries instead of a period.
+- **Dry run:** `-dry-run` reports each log's range and entry count without loading anything.
+
+**Speed and politeness:**
+
+- **Concurrency:** each log is read with `-fetch-concurrency` (8) tile requests at once, and `-parallel-logs` (4) logs at once. Entries are parsed on every CPU (`-parsers`).
+- **Retries:** the client retries 429s and 5xx responses, honouring `Retry-After`, and logs each retry.
+- **Contact details:** set `-ua` to include your email address or URL, as log operators ask of bulk readers.
+- **Measured speed:** in tests with tiles on local disk and ClickHouse on the same host, it loaded about 80,000 entries (60,000 rows after duplicates) a second. From a log over the internet, the network and the log's rate limits usually set the pace.
+
+**Re-reading and archives:**
+
+- **Tile cache:** `-cache DIR` keeps every verified tile, so a second run over the same entries reads nothing from the log. The directory only grows.
+- **Local copies:** `-source` reads tiles from somewhere other than the log's URL, with a single `-log`:
+  - a local mirror (`file:///path`, or `gzip+file:///path` for gzip-compressed data tiles);
+  - or [ct-archive](https://github.com/geomys/ct-archive) zip files (`archive+file:///path`).
+  
+  For a large historical load, downloading an archive once and loading from it avoids the logs' rate limits entirely.
+
+**Other settings:**
+
+- `-dedup` (4 million serial numbers) drops the second copy of a certificate, such as the final certificate after its precertificate, or the same certificate in another log. ClickHouse would merge these anyway.
+- `-ignore` takes the same rules as `certstream-clickhouse`; Google's merge-delay test certificates are ignored by default.
+- `-no-ccadb` skips the CCADB download (`ca_owner` is then `unknown`).
+- `-state` names the progress file (`tiled-backfill-state.json`). Progress is kept per log and per range, so a different period starts fresh.
+
 ### certstream-web
 
 `certstream-web` is a small web UI for the certificates in ClickHouse: a standalone binary with its own YAML config ([`cmd/certstream-web/certstream-web.example.yaml`](cmd/certstream-web/certstream-web.example.yaml)) holding the ClickHouse address and credentials, the outgoing mail server and some limits. The pages are plain HTML and CSS with a little vanilla JavaScript, all built into the binary; nothing is loaded from other sites.

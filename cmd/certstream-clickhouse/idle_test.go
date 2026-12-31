@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/d-Rickyy-b/certstream-server-go/internal/chcerts"
 )
 
 // wsServer starts a websocket server that pings every pingEvery (never, if
@@ -58,7 +60,7 @@ func TestIdleTimeout(t *testing.T) {
 
 	// A silent server is given up on after idleTimeout.
 	start := time.Now()
-	err := readConnection(context.Background(), wsServer(t, 0), rows, newIgnoreRules(), nil)
+	err := readConnection(context.Background(), wsServer(t, 0), rows, chcerts.NewIgnoreRules(), nil)
 	if err == nil || !strings.Contains(err.Error(), "timeout") {
 		t.Fatalf("silent server: err = %v, want a timeout", err)
 	}
@@ -71,7 +73,7 @@ func TestIdleTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 
-	err = readConnection(ctx, wsServer(t, 100*time.Millisecond), rows, newIgnoreRules(), nil)
+	err = readConnection(ctx, wsServer(t, 100*time.Millisecond), rows, chcerts.NewIgnoreRules(), nil)
 	if ctx.Err() == nil {
 		t.Fatalf("pinging server: connection ended early: %v", err)
 	}

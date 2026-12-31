@@ -182,7 +182,7 @@ func (w *Watcher) watchNewLogs() {
 // updateLogs checks the transparency log list for new logs and adds new workers for those to the watcher.
 func (w *Watcher) updateLogs() {
 	// Download and parse CCADB data for CA ownership
-	ccadbURL := "https://ccadb.my.salesforce-sites.com/ccadb/AllCertificateRecordsCSVFormatv4"
+	ccadbURL := CCADBURL
 	log.Println("Downloading CCADB data for CA ownership...")
 	caOwners, err := DownloadAndParseCSV(ccadbURL, 18, 0, true)
 	if err != nil {

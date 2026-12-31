@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/VictoriaMetrics/metrics"
+
+	"github.com/d-Rickyy-b/certstream-server-go/internal/chcerts"
 )
 
 // stats holds the loader's counters. They are cumulative since start.
@@ -36,7 +38,7 @@ var stats struct {
 	lastError atomic.Pointer[errorInfo]
 
 	queueLen, queueCap, dedupSize func() int
-	ignore                        *ignoreRules
+	ignore                        *chcerts.IgnoreRules
 }
 
 type errorInfo struct {
@@ -257,9 +259,10 @@ func ruleStats() []ruleStat {
 		return []ruleStat{}
 	}
 
-	out := make([]ruleStat, len(stats.ignore.rules))
-	for i, r := range stats.ignore.rules {
-		out[i] = ruleStat{Rule: r.String(), Ignored: r.count.Load()}
+	rules := stats.ignore.Rules()
+	out := make([]ruleStat, len(rules))
+	for i, r := range rules {
+		out[i] = ruleStat{Rule: r.String(), Ignored: r.Count()}
 	}
 
 	return out
